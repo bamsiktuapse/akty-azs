@@ -156,11 +156,14 @@ let act = store.get("act", null) || newAct();
 
 function today(){ const d=new Date(); return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate()); }
 function pad(n){ return String(n).padStart(2,"0"); }
+/* время по умолчанию: убытие — сейчас, прибытие — на 2 часа раньше (оба поля можно исправить) */
+function hhmm(d){ return pad(d.getHours())+":"+pad(d.getMinutes()); }
+function nowTimes(){ const d=new Date(); return { tArr: hhmm(new Date(d.getTime()-2*3600e3)), tDep: hhmm(d) }; }
 function newAct(azs){
   const num = azs || (ref.azs[0] ? ref.azs[0].num : "");
-  return { id: Date.now(), azs: num, date: today(), req:"", desc:"", tArr:"", tDep:"", km: (azsOf(num).km||""),
+  return Object.assign({ id: Date.now(), azs: num, date: today(), req:"", desc:"", km: (azsOf(num).km||""),
     equip:[{place:"",off:"",on:""}], works:[""], mats:[],
-    forms:{vr:true, pl:true, vbrr:false, kkt:false} };
+    forms:{vr:true, pl:true, vbrr:false, kkt:false} }, nowTimes());
 }
 function saveAct(){ store.set("act", act); }
 function saveRef(){ store.set("ref", ref); }
@@ -297,6 +300,7 @@ function bindAct(){
     let v=e.target.value.trim(); if(v.toUpperCase().startsWith(REQ_PREFIX)){ v=v.slice(REQ_PREFIX.length); e.target.value=v; }
     act.req = v ? REQ_PREFIX+v : ""; saveAct(); updateTitle();
   });
+  $("#tNow").onclick=()=>{ Object.assign(act, nowTimes()); $("#f-tArr").value=act.tArr; $("#f-tDep").value=act.tDep; saveAct(); toast("Убытие — сейчас, прибытие — на 2 часа раньше"); };
   $("#f-km").addEventListener("change",e=>{
     act.km=e.target.value; saveAct();
     const a=ref.azs.find(x=>String(x.num)===String(act.azs));
@@ -806,13 +810,55 @@ function renderPrint(){
     : `<p class="muted">Выберите хотя бы один акт.</p>`;
   fitPages();
 }
-/* масштаб листа A4 под ширину экрана */
+/* масштаб листа A4: 1 — по ширине экрана; больше — увеличение (щипок двумя пальцами, двойное касание, кнопки − +) */
+let pageZoom=1;
+const ZOOM_MAX=4;
 function fitPages(){
+  const box=$("#pages"); if(!box) return;
+  const k=Math.min(1, box.clientWidth/794)*pageZoom;
+  box.classList.toggle("zoomed", pageZoom>1);
   document.querySelectorAll(".pagewrap").forEach(w=>{
-    const p=w.firstElementChild; const k=Math.min(1, w.clientWidth/794);
-    p.style.transform=`scale(${k})`; w.style.height=(p.offsetHeight*k)+"px";
+    const p=w.firstElementChild;
+    p.style.transform=`scale(${k})`; w.style.width=(794*k)+"px"; w.style.height=(p.offsetHeight*k)+"px";
   });
+  const z=$("#zoomVal"); if(z) z.textContent=Math.round(pageZoom*100)+"%";
 }
+/* меняет масштаб, оставляя точку (x,y) экрана на месте */
+function setZoom(z, x, y){
+  const box=$("#pages"); z=Math.max(1, Math.min(ZOOM_MAX, z));
+  if(!box || Math.abs(z-pageZoom)<0.001) return;
+  const r=box.getBoundingClientRect();
+  if(x==null){ x=r.left+box.clientWidth/2; y=innerHeight/2; }
+  const cx=box.scrollLeft+(x-r.left), cy=scrollY+y, f=z/pageZoom;
+  pageZoom=z; fitPages();
+  box.scrollLeft=cx*f-(x-r.left);
+  window.scrollTo(scrollX, cy*f-y);
+}
+(function pinchZoom(){
+  const box=$("#pages"); if(!box) return;
+  let d0=0, z0=1, lastTap=0;
+  const dist=t=>Math.hypot(t[0].clientX-t[1].clientX, t[0].clientY-t[1].clientY);
+  box.addEventListener("touchstart",e=>{
+    if(e.touches.length===2){ d0=dist(e.touches); z0=pageZoom; e.preventDefault(); }
+    else if(e.touches.length===1){
+      const now=Date.now();
+      if(now-lastTap<300){ const t=e.touches[0]; setZoom(pageZoom>1 ? 1 : 2.5, t.clientX, t.clientY); e.preventDefault(); lastTap=0; }
+      else lastTap=now;
+    }
+  },{passive:false});
+  box.addEventListener("touchmove",e=>{
+    if(e.touches.length===2 && d0){
+      e.preventDefault();
+      const t=e.touches; setZoom(z0*dist(t)/d0, (t[0].clientX+t[1].clientX)/2, (t[0].clientY+t[1].clientY)/2);
+    }
+  },{passive:false});
+  box.addEventListener("touchend",e=>{ if(e.touches.length<2) d0=0; });
+  box.addEventListener("wheel",e=>{ if(e.ctrlKey){ e.preventDefault(); setZoom(pageZoom*(e.deltaY<0?1.15:1/1.15), e.clientX, e.clientY); } },{passive:false});
+  box.addEventListener("dblclick",e=>setZoom(pageZoom>1 ? 1 : 2.5, e.clientX, e.clientY));
+  $("#zoomIn").onclick=()=>setZoom(pageZoom*1.5);
+  $("#zoomOut").onclick=()=>setZoom(pageZoom/1.5);
+  $("#zoomVal").onclick=()=>setZoom(1);
+})();
 if(document.fonts) document.fonts.ready.then(()=>{ if(!$("#tab-print").classList.contains("hidden")) renderPrint(); });
 window.addEventListener("resize",()=>{ if(!$("#tab-print").classList.contains("hidden")) fitPages(); });
 function actFileName(){ return [fmtDate(act.date), act.azs, act.req].filter(Boolean).join(" ").replace(/[\\/:*?"<>|]/g,"_"); }
@@ -1037,7 +1083,7 @@ function renderMailCfg(){
 }
 function bindMailCfg(){
   $("#s-mailOn").onchange=e=>{ settings.mailOn=e.target.checked; store.set("settings",settings); };
-  $("#mailPass").onchange=e=>{ const v=e.target.value.trim(); if(!v) return; Android.mailSetPass(v); e.target.value=""; renderMailCfg(); toast("Пароль сохранён"); };
+  $("#mailPass").onchange=e=>{ const v=e.target.value.trim(); if(!v) return; const err=Android.mailSetPass(v); e.target.value=""; renderMailCfg(); if(err) alert("Пароль не сохранён: "+err); else toast("Пароль сохранён"); };
   ["mailFrom","mailSmtp","mailImap"].forEach(k=>$("#s-"+k).addEventListener("input",()=>setTimeout(renderMailCfg)));   // после записи в settings
   $("#mailTest").onclick=async()=>{ if(!mailReady()) return alert("Укажите адрес и пароль приложения."); const c=mailCfg(); toast("Проверяю…");
     try{ await mailCall("check", {host:c.imap.host, port:c.imap.port, user:c.from, since:imapDate(new Date()), keys:[]}); alert("Вход в почту "+c.from+" выполнен."); }
@@ -1098,7 +1144,7 @@ function learn(){
 }
 function repeatAct(src){
   const a=JSON.parse(JSON.stringify(src));
-  a.id=Date.now(); a.date=today(); a.req=""; a.tArr=""; a.tDep=""; delete a.saved;
+  a.id=Date.now(); a.date=today(); a.req=""; Object.assign(a, nowTimes()); delete a.saved;
   a.equip.forEach(e=>{ e.off=""; e.on=""; });
   a.mats.forEach(m=>{ if(m.sn!=null) m.sn=""; });
   return a;
@@ -1756,9 +1802,11 @@ async function checkUpdate(manual){
     const ok=res.filter(r=>r.status==="fulfilled");
     if(!ok.length) throw res[0].reason;
     const failed=sources.filter((s,i)=>res[i].status==="rejected").map(s=>s.title+" источник недоступен ("+res[sources.indexOf(s)].reason.message+")");
-    const apks=ok.flatMap(r=>r.value).map(f=>{ const m=f.name.match(APK_RE); return m && Object.assign(f,{version:m[1]}); }).filter(Boolean)
+    /* только подписанные сборки: рядом лежит <имя>.sig в том же источнике, подпись проверяет приложение (UpdateSignature.java) */
+    const apks=ok.flatMap(r=>r.value.map(f=>{ const m=f.name.match(APK_RE), s=r.value.find(x=>x.name===f.name+".sig");
+        return m && s && Object.assign(f,{version:m[1], sig:s.url}); })).filter(Boolean)
       .sort((a,b)=>cmpVer(b.version,a.version));
-    if(!apks.length) throw new Error("в папке нет файлов AktyAZS_vX.Y.apk");
+    if(!apks.length) throw new Error("в папке нет подписанных файлов AktyAZS_vX.Y.apk (с AktyAZS_vX.Y.apk.sig)");
     const top=apks[0];
     const note=failed.length ? " · "+failed.join("; ") : "";
     if(cmpVer(top.version, APP_VERSION)<=0){ setUpd("Установлена последняя версия ("+APP_VERSION+")"+note); if(manual) toast("Обновлений нет"); return; }
@@ -1808,7 +1856,7 @@ async function checkWebUpdate(manual){
 }
 /* автопроверка без сети или с ошибкой молчит: статус показывается только в «О приложении» */
 function setUpd(t){ updState=t; const st=$("#updStatus"); if(st) st.textContent=t; }
-function downloadNext(){ const f=updQueue.shift(); if(!f) return false; toast("Скачиваю "+f.name+"…"); Android.downloadApk(f.url, f.name); return true; }
+function downloadNext(){ const f=updQueue.shift(); if(!f) return false; toast("Скачиваю "+f.name+"…"); Android.downloadApk(f.url, f.name, f.sig||""); return true; }
 window.onUpdProgress=p=>{ if(p>=0) setUpd("Скачивание… "+p+"%"); };
 window.onUpdDone=err=>{
   if(!err){ setUpd("Открыта установка новой версии"); return; }
@@ -1842,13 +1890,13 @@ function showAbout(){
       <h4>Акт</h4>
       <ol>
         <li>«Новый» в шапке начинает новый акт (заполненный сохраняется в базу).</li>
-        <li>Вкладка «Акт»: АЗС, дата, номер заявки, описание (▦ — считать штрихкод/QR заявки), время прибытия и убытия, километраж.</li>
+        <li>Вкладка «Акт»: АЗС, дата, номер заявки, описание (▦ — считать штрихкод/QR заявки), время прибытия и убытия (в новом акте убытие — текущее время, прибытие — на 2 часа раньше; оба можно исправить, 🕑 — снова поставить от текущего времени), километраж.</li>
         <li>«Оборудование и пломбы»: место установки, снятые и установленные пломбы и серийные номера — вручную или кнопкой 📷 (фото пломбы, наклейки, штрихкода или QR распознаётся без интернета).</li>
         <li>Работы и расходный материал — из списков или вручную.</li>
       </ol>
       <h4>Печать и отправка</h4>
       <ol>
-        <li>Вкладка «Печать»: отметьте нужные акты — ВР, Пломбы, ВБРР, ККТ.</li>
+        <li>Вкладка «Печать»: отметьте нужные акты — ВР, Пломбы, ВБРР, ККТ. Лист можно увеличить: двумя пальцами, двойным касанием или кнопками − +; нажатие на проценты возвращает размер по ширине экрана.</li>
         <li>«Печать» — на принтер; «Сохранить PDF» — ${NATIVE?"в «Загрузки/АЗС/Акты»":"через меню «Поделиться» (например, «Сохранить в Файлы»)"}.</li>
         <li>«✉ На почту» — письмо с PDF: «Кому» — почта АЗС и адреса из настроек, тема — имя файла, в тексте просьба подписать и ссылка для ответа.${NATIVE?"":" На iPhone выберите «Почта» в меню «Поделиться» и вставьте скопированный адрес в «Кому»."}</li>
         ${NATIVE?`<li>Отправка прямо из приложения: «Данные → Почта для отправки» — ваш адрес и пароль приложения. Тогда «✉ На почту» отправляет письмо сразу, с кнопкой «Для ответа нажмите сюда»; ответ с подписанным актом приложение находит само (при запуске и по «✉ Проверить ответы» в «Базе») и сохраняет в «Загрузки/АЗС».</li>`:""}
@@ -1860,7 +1908,7 @@ function showAbout(){
         <li>Заправки по топливной карте: дата, литры, фото чека. Остаток на начало месяца переносится с прошлого отчёта, его можно исправить.</li>
         <li>«Отчёт PDF» — маршрутные листы, акт использования ТС, отчёт и чеки с вашей подписью; «Маршруты DOCX» — даты и снимки маршрутов.</li>
       </ol>
-      ${NATIVE?`<div class="warn"><b>⚠ Пароль приложения почты.</b> Он хранится в памяти телефона и в файл «Резервная копия» не попадает, но может попасть в резервную копию самого Android (Google Диск, перенос на новый телефон). Поэтому указывайте только «пароль приложения», не основной пароль от почты; если телефон потерян, продан или сдан в ремонт — удалите этот пароль приложения в Яндекс ID → Безопасность → Пароли приложений (Gmail, Mail.ru — в своих настройках): письма из приложения перестанут отправляться, сама почта останется в безопасности.</div>`:""}
+      ${NATIVE?`<div class="warn"><b>⚠ Пароль приложения почты.</b> Он хранится только в этом телефоне в зашифрованном виде: в файл «Резервная копия», резервную копию Android (Google Диск) и перенос на новый телефон не попадает — на новом телефоне введите его заново. Указывайте только «пароль приложения», не основной пароль от почты; если телефон потерян, продан или сдан в ремонт — удалите этот пароль приложения в Яндекс ID → Безопасность → Пароли приложений (Gmail, Mail.ru — в своих настройках): письма из приложения перестанут отправляться, сама почта останется в безопасности.</div>`:""}
       <h4>База и данные</h4>
       <ol>
         <li>«База» — все акты с поиском; акт можно открыть, повторить для новой заявки или удалить.</li>
@@ -1868,18 +1916,84 @@ function showAbout(){
         <li>«Нераспознанные фото» — снимки, с которых не удалось считать номер или код, сохраняются сами (последние ${MISS_MAX}); «Выгрузить ZIP» собирает их в архив.</li>
         <li>«Резервная копия → Сохранить» — все данные и база актов одним файлом; «Восстановить» — на этом или другом телефоне.</li>
       </ol>
+      <h4>Обратная связь</h4>
+      <ol>
+        <li>Кнопка «✉ Обратная связь» в этом окне: выберите тип (ошибка, пожелание, вопрос), напишите сообщение и, если ждёте ответа, контакт.</li>
+        <li>Галочка «Приложить технические данные» добавляет версию приложения, модель телефона и сведения об ошибках — что именно уйдёт, видно под галочкой. Акты, адреса и пароли не отправляются.</li>
+        <li>Без интернета сообщение сохраняется и уходит само при следующем запуске. Одно сообщение — не чаще раза в 30 секунд.</li>
+      </ol>
       <h4>Обновления</h4>
       <ol>
         <li>Новая версия проверяется при каждом запуске (нужен интернет); перед установкой приложение спросит. Данные сохраняются.</li>
         ${NATIVE?"":"<li>Установка на iPhone: открыть сайт в Safari → «Поделиться» → «На экран „Домой“».</li>"}
       </ol>
     </details>
-    <div class="btns"><button class="btn pri" id="updCheck">Проверить обновления</button></div>
+    <div class="btns"><button class="btn pri" id="updCheck">Проверить обновления</button><button class="btn" id="fbOpen">✉ Обратная связь</button></div>
     <div class="hint" id="updStatus">${esc(updState)}</div>
     <h4>Последние версии</h4>${vers||'<p class="muted">—</p>'}
     <p class="author">Автор: <b>B@m$ik</b></p>
   </div></div>`);
   bg.querySelector("#updCheck").onclick=()=>checkUpdate(true);
+  bg.querySelector("#fbOpen").onclick=openFeedback;
+}
+
+/* ================= Обратная связь =================
+   Сообщение автору в общую Google Форму (Проекты\_разное\feedback-form.md). На Android — окно и очередь в Java (Feedback.java),
+   в веб-версии — здесь: без сети сообщение ждёт в localStorage и уходит при следующем запуске. */
+const FB_URL="https://docs.google.com/forms/d/e/1FAIpQLScDgKwOw11O4wnC9qYWLQbHl32YoQkIbRFWuulYbB0wDgHoGg/formResponse";
+const FB_F={app:"entry.400813246", ver:"entry.485866845", type:"entry.1186754114", msg:"entry.102019728", contact:"entry.1978692563", sys:"entry.2119105850", tech:"entry.2077322814"};
+const FB_TYPES=["Ошибка","Пожелание","Вопрос"], FB_QMAX=20, FB_GAP=30000;
+const errLog=[];   // последние ошибки страницы — для «технических данных» (без данных актов)
+function logErr(t){ errLog.push(new Date().toISOString().slice(0,19)+" "+String(t).slice(0,300)); if(errLog.length>50) errLog.shift(); }
+window.addEventListener("error",e=>logErr((e.message||"ошибка")+(e.filename?" @"+e.filename.split("/").pop()+":"+e.lineno:"")));
+window.addEventListener("unhandledrejection",e=>logErr("promise: "+(e.reason && e.reason.message || e.reason)));
+function fbTech(){
+  return ["Экран: "+innerWidth+"×"+innerHeight+" @"+(devicePixelRatio||1), "Актов в базе: "+acts.length+", АЗС в справочнике: "+ref.azs.length,
+    "Почта из приложения: "+(settings.mailFrom?"настроена":"нет"), ...(errLog.length?["Ошибки:"].concat(errLog):["Ошибок не было"])].join("\n");
+}
+const fbClip=(v,n)=>{ v=String(v||"").trim(); return v.length<=n ? v : v.slice(0,n-1)+"…"; };
+function fbBody(type, msg, contact, withTech){
+  const v={app:"Акты АЗС", ver:APP_VERSION, type, msg:fbClip(msg,4000), contact:fbClip(contact,300),
+    sys:withTech ? fbClip((NATIVE?"Android":"Веб")+" · "+navigator.userAgent+" · "+navigator.language,300) : "", tech:withTech ? fbClip(fbTech(),8000) : ""};
+  return Object.keys(FB_F).map(k=>FB_F[k]+"="+encodeURIComponent(v[k]||"")).join("&");
+}
+async function fbPost(body){   // форма не даёт CORS: ответ не читается, «ушло» = запрос дошёл до сервера
+  try{ await fetch(FB_URL,{method:"POST", mode:"no-cors", headers:{"Content-Type":"application/x-www-form-urlencoded;charset=UTF-8"}, body}); return true; }
+  catch(e){ return false; }
+}
+const fbQueue=()=>{ try{ return JSON.parse(localStorage.getItem("akt2fb")||"[]"); }catch(e){ return []; } };
+const fbSaveQ=q=>{ try{ localStorage.setItem("akt2fb", JSON.stringify(q.slice(-FB_QMAX))); }catch(e){} };
+async function fbSendQueued(){
+  const q=fbQueue(); if(!q.length || navigator.onLine===false) return;
+  while(q.length && await fbPost(q[0])) q.shift();
+  fbSaveQ(q);
+}
+let fbLast=0;
+function openFeedback(){
+  if(NATIVE && Android.feedback) return Android.feedback(fbTech());
+  const bg=sheet("Обратная связь", `<div class="bd"><div class="pad">
+    <div class="muted">Сообщение уйдёт автору приложения. Напишите, что случилось или что хотелось бы изменить.</div>
+    <div class="chips" id="fbType">${FB_TYPES.map((t,i)=>`<button class="chip${i?"":" on"}" data-t="${t}">${t}</button>`).join("")}</div>
+    <label>Сообщение</label><textarea id="fbMsg" rows="5" maxlength="4000"></textarea>
+    <label>Контакт, если ждёте ответа (необязательно)</label><input id="fbContact" maxlength="300">
+    <label class="check"><input type="checkbox" id="fbTech" checked> Приложить технические данные</label>
+    <div class="hint" id="fbPrev" style="white-space:pre-wrap">Приложение: Акты АЗС ${esc(APP_VERSION)}\nСистема: ${esc((NATIVE?"Android":"Веб")+" · "+navigator.userAgent)}\n\n${esc(fbTech())}</div>
+    <div class="btns"><button class="btn pri" id="fbSend" style="flex:1">Отправить</button></div>
+  </div></div>`);
+  let type=FB_TYPES[0];
+  bg.querySelector("#fbType").onclick=e=>{ const b=e.target.closest("[data-t]"); if(!b) return; type=b.dataset.t; bg.querySelectorAll("#fbType .chip").forEach(c=>c.classList.toggle("on",c===b)); };
+  bg.querySelector("#fbTech").onchange=e=>{ bg.querySelector("#fbPrev").style.opacity=e.target.checked?1:.35; };
+  bg.querySelector("#fbSend").onclick=async e=>{
+    const msg=bg.querySelector("#fbMsg").value.trim();
+    if(!msg) return toast("Напишите сообщение");
+    const wait=FB_GAP-(Date.now()-fbLast); if(wait>0) return toast("Следующее сообщение можно отправить через "+Math.ceil(wait/1000)+" с.");
+    fbLast=Date.now(); e.target.disabled=true;
+    const body=fbBody(type, msg, bg.querySelector("#fbContact").value, bg.querySelector("#fbTech").checked);
+    const ok=navigator.onLine!==false && await fbPost(body);
+    if(!ok){ const q=fbQueue(); q.push(body); fbSaveQ(q); } else fbSendQueued();
+    bg.remove();
+    alert(ok ? "Спасибо, сообщение отправлено." : "Сейчас нет интернета. Сообщение сохранено и будет отправлено, когда появится интернет.");
+  };
 }
 
 /* ================= Навигация ================= */
@@ -1928,4 +2042,5 @@ $("#camInput").onchange=e=>onPhoto(e.target.files[0]);
 })();
 bindAct(); bindDb(); bindData(); renderAct();
 setTimeout(()=>checkUpdate(false), 3000);   // проверка обновлений при каждом запуске, без настроек
+if(!NATIVE) setTimeout(fbSendQueued, 5000);   // обратная связь, не ушедшая без сети (на Android — Feedback.sendQueuedAsync)
 setTimeout(()=>checkReplies(false), 8000);   // ответы с подписанными актами — при каждом запуске, без сети молча

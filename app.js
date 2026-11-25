@@ -131,6 +131,7 @@ function defaultRef(){
     seals: D.seals,
     works: DEFAULT_WORKS.slice(),
     equipBase: inv.filter(i=>i.sn).map(i=>({azs:i.azs, model:i.model, sn:i.sn, date:"", req:""})),
+    fnLog: [],     // замены ФН: {azs, place, fn, old, type, date, req, actId} — сроки ФН и поиск по номеру
     routes: {},    // снимок маршрута по номеру АЗС (data-URL JPEG) — для «Маршрутов» отчёта по ГСМ
     refuels: []    // заправки по топливной карте: {id, date, liters, photo}
   };
@@ -149,6 +150,7 @@ function cleanImages(r, st){
 let ref = store.get("ref", null) || defaultRef();
 let settings = Object.assign({}, DEFAULT_SETTINGS, store.get("settings", {}));
 cleanImages(ref, settings);
+if(!Array.isArray(ref.fnLog)) ref.fnLog=[];   // справочник прежних версий
 delete settings.fioShort; delete settings.fioGen; delete settings.fioOv;   // поля прежних версий
 ["updSrc","updLink","updSrc2","updLink2","updAuto","updChecked"].forEach(k=>delete settings[k]);   // настройки обновлений прежних версий
 let acts = store.get("acts", []);
@@ -310,6 +312,8 @@ function bindAct(){
 
   $("#addEq").onclick=()=>{ act.equip.push({place:"",off:"",on:""}); saveAct(); renderEquip(); };
   $("#addWork").onclick=()=>{ act.works.push(""); saveAct(); renderWorks(); const t=document.querySelectorAll("#workList textarea"); t[t.length-1].focus(); };
+  $("#replEq").onclick=replaceEquipSheet;
+  $("#replFn").onclick=replaceFnSheet;
   $("#addMat").onclick=()=>{ act.mats.push({name:"",qty:"1",unit:"шт"}); saveAct(); renderMats(); };
 
   $("#eqList").addEventListener("input",e=>{
@@ -463,7 +467,7 @@ function makeRanker(mode){
   };
 }
 /* запасной вариант без нейросети телефона (браузер): Tesseract, несколько проходов по разным версиям снимка */
-async function recognizeText(file, mode, progress){
+async function recognizeText(file, mode, progress, items){
   const img=await loadImg(file);
   try{
     const w=await getWorker(p=>progress(p));
@@ -474,8 +478,9 @@ async function recognizeText(file, mode, progress){
     const rank=makeRanker(mode);
     for(let p=0;p<passes.length;p++){
       progress(0, p+1, passes.length); await pause();
-      const {data}=await w.recognize(passes[p]());
+      const cv=passes[p](), {data}=await w.recognize(cv);
       rank.add(data.text, (data.words||[]).map(x=>({t:x.text, c:x.confidence})), data.confidence*0.5);
+      if(items && p<3) (data.lines||[]).forEach(l=>l.bbox && items.push({t:l.text, b:[l.bbox.x0/cv.width, l.bbox.y0/cv.height, l.bbox.x1/cv.width, l.bbox.y1/cv.height]}));
       if(rank.sure()) break;   // уверенно распознано — дальше не ищем
     }
     return rank.list();
@@ -494,12 +499,15 @@ function smear(src, k){
   }
   g.putImageData(o,0,0); return c;
 }
-async function decodeCodes(file, progress){
+/* boxes (необязательно) — сюда попадут найденные коды с рамкой в долях кадра [x0,y0,x1,y1] */
+async function decodeCodes(file, progress, boxes){
   const img=await loadImg(file);
   try{
     // встроенный распознаватель системы (есть в Chrome/WebView на многих Android) — быстрый и точный
     if("BarcodeDetector" in window){
-      try{ const r=await new BarcodeDetector().detect(img); const v=uniq(r.map(x=>String(x.rawValue||"").trim())); if(v.length) return v; }catch(e){}
+      try{ const r=await new BarcodeDetector().detect(img); const v=uniq(r.map(x=>String(x.rawValue||"").trim()));
+        if(boxes) r.forEach(x=>{ const bb=x.boundingBox; if(bb && x.rawValue) boxes.push({t:String(x.rawValue).trim(), b:[bb.x/img.width, bb.y/img.height, (bb.x+bb.width)/img.width, (bb.y+bb.height)/img.height]}); });
+        if(v.length) return v; }catch(e){}
     }
     if(!window.ZXing) await loadScript("vendor/zxing.min.js");
     const Z=ZXing, hints=new Map();
@@ -509,7 +517,7 @@ async function decodeCodes(file, progress){
       Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.CODE_93, Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.ITF, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.CODABAR]);
     const reader=new Z.MultiFormatReader(); reader.setHints(hints);
     const read=(cv, both)=>{ for(const Bin of both ? [Z.HybridBinarizer, Z.GlobalHistogramBinarizer] : [Z.HybridBinarizer]){
-      try{ const r=reader.decode(new Z.BinaryBitmap(new Bin(new Z.HTMLCanvasElementLuminanceSource(cv)))); if(r && r.getText()) return r.getText().trim(); }catch(e){} } return ""; };
+      try{ const r=reader.decode(new Z.BinaryBitmap(new Bin(new Z.HTMLCanvasElementLuminanceSource(cv)))); if(r && r.getText()) return r; }catch(e){} } return null; };
     // кадры по возрастанию затрат: целиком (уменьшенный и крупнее); центр без уменьшения; центр с увеличением (мелкий код); четверти; наклон 30°/60°
     const C=[.2,.2,.6,.6], C2=[.3,.3,.4,.4], Q=[[0,0,.55,.55],[.45,0,.55,.55],[0,.45,.55,.55],[.45,.45,.55,.55]];
     const tries=[ [1600,0], [1600,90], [2600,0], [2600,90], [2400,0,C], [2400,90,C], [3200,0,C2], [3200,90,C2],
@@ -518,8 +526,15 @@ async function decodeCodes(file, progress){
     for(let i=0;i<tries.length && Date.now()-t0<20000;i++){
       const [side,rot,crop]=tries[i]; progress && progress(i+1, tries.length); await pause();
       const c=toCanvas(img, side, rot, crop);
-      const v = read(c, true) || read(smear(c, 9)) || read(enhance(c, 2));
-      if(v) return [v];
+      const r = read(c, true) || read(smear(c, 9)) || read(enhance(c, 2));
+      if(r){
+        const v=r.getText().trim(), pts=(rot===0 && r.getResultPoints && r.getResultPoints())||[];
+        if(boxes && pts.length){   // точки кода в кадре → доли всего снимка (кадр мог быть частью снимка)
+          const [fx,fy,fw,fh]=crop||[0,0,1,1], xs=pts.map(q=>fx+q.getX()/c.width*fw), ys=pts.map(q=>fy+q.getY()/c.height*fh);
+          boxes.push({t:v, b:[Math.min(...xs)-.03, Math.min(...ys)-.03, Math.max(...xs)+.03, Math.max(...ys)+.03]});
+        }
+        return [v];
+      }
     }
     return [];
   } finally { URL.revokeObjectURL(img.src); }
@@ -534,57 +549,268 @@ async function mlScan(file, mode){
 
 let camCb=null;
 function scan(mode, cb){ camCb={mode,cb}; const inp=$("#camInput"); inp.value=""; inp.click(); }
-/* mode: digits — номера пломб (код или текст), serial — серийный номер (код или текст), text — только штрихкод/QR (описание, работы) */
+const normCode=v=>String(v||"").toUpperCase().replace(/O/g,"0").replace(/I/g,"1").replace(/[^A-Z0-9]/g,"");
+/* номера ФН — 16 цифр (обычно начинаются с 7); сначала такие */
+function fnNumbers(texts){
+  const all=uniq((texts.join(" ").replace(/[OО]/g,"0").match(/\d+/g)||[]).filter(x=>x.length===16));   // без lookbehind: старый Safari его не знает
+  return all.filter(x=>x[0]==="7").concat(all.filter(x=>x[0]!=="7"));
+}
+/* mode: digits — номера пломб (код или текст), serial — серийный номер (код или текст), fn — номер ФН (16 цифр),
+   text — только штрихкод/QR (описание, работы). Найденное отмечается рамками прямо на фото: нажатие на рамку выбирает значение */
 async function onPhoto(file){
   const {mode, cb}=camCb||{}; if(!file||!cb) return;
-  const title={digits:"Номера пломб с фото", serial:"Серийный номер с фото", text:"Штрихкод / QR-код"}[mode];
+  const rm = mode==="fn" ? "serial" : mode;   // как распознавать
+  const title={digits:"Номера пломб с фото", serial:"Серийный номер с фото", fn:"Номер ФН с фото", text:"Штрихкод / QR-код"}[mode];
   const bg=sheet(title,
-    `<div class="bd"><div class="pad"><img alt=""><p class="muted" data-st>Ищу штрихкод или QR-код…</p><div class="chips" data-ch></div>
-     <label>Результат (можно исправить)</label>${mode==="text" ? `<textarea data-res rows="3"></textarea>` : `<input data-res ${mode==="digits"?'inputmode="numeric"':'autocapitalize="characters"'}>`}
+    `<div class="bd"><div class="pad"><div class="shot"><img alt=""><div data-marks></div></div><p class="muted" data-st>Ищу штрихкод или QR-код…</p><div class="chips" data-ch></div>
+     <label>Результат (можно исправить)</label>${mode==="text" ? `<textarea data-res rows="3"></textarea>` : `<input data-res ${mode==="digits"||mode==="fn"?'inputmode="numeric"':'autocapitalize="characters"'}>`}
      <div class="btns"><button class="btn" data-again>Переснять</button><button class="btn pri" data-ok style="flex:1">Добавить</button></div></div></div>`);
   bg.querySelector("img").src=URL.createObjectURL(file);
-  const st=bg.querySelector("[data-st]"), res=bg.querySelector("[data-res]"), ch=bg.querySelector("[data-ch]");
+  const st=bg.querySelector("[data-st]"), res=bg.querySelector("[data-res]"), ch=bg.querySelector("[data-ch]"), marks=bg.querySelector("[data-marks]");
   bg.querySelector("[data-ok]").onclick=()=>{ const v=mode==="digits"?parseSeals(res.value):[res.value.trim()].filter(Boolean); if(v.length) cb(v); bg.remove(); };
   if(mode==="text") bg.querySelector("[data-ok]").textContent="Вставить";
   bg.querySelector("[data-again]").onclick=()=>{ bg.remove(); scan(mode, cb); };
+  const items=[];   // всё найденное с рамками: {t — текст строки или кода, b — [x0,y0,x1,y1] в долях снимка}
   try{
     let found=[], how="";
-    const fromCodes=codes=>mode==="digits" ? extract(codes.join(" "),"digits") : mode==="serial" ? uniq(codes.concat(extract(codes.join(" "),"serial"))) : codes;
+    const fromCodes=codes=>rm==="digits" ? extract(codes.join(" "),"digits") : rm==="serial" ? uniq(codes.concat(extract(codes.join(" "),"serial"))) : codes;
     // сначала нейросети телефона; если их нет (браузер) или они не запустились — ZXing и Tesseract
     let ml=null;
     if(NATIVE && Android.mlScan){
       st.textContent="Распознаю нейросетью на телефоне…";
-      ml=await mlScan(file, mode).catch(e=>{ console.warn("ML Kit:", e); return null; });
+      ml=await mlScan(file, rm).catch(e=>{ console.warn("ML Kit:", e); return null; });
     }
     if(ml){
+      (ml.codeBoxes||[]).concat(ml.lines||[]).forEach(x=>{ if(x.b) items.push({t:x.t, b:x.b}); });
       if((ml.codes||[]).length){ how="по коду"; found=fromCodes(ml.codes); }
-      if(!found.length && mode!=="text"){
-        const rank=makeRanker(mode), lines=ml.lines||[];
+      if(!found.length && rm!=="text"){
+        const rank=makeRanker(rm), lines=ml.lines||[];
         rank.add(lines.map(l=>l.t).join("\n"), lines.map(l=>({t:l.t, c:(l.c||0)*100})), 0);
         found=rank.list(); how="по тексту";
       }
       if(!found.length){   // нейросеть ничего не нашла — ещё поиск кода прежним способом (блёклые, мелкие коды)
-        const codes=await decodeCodes(file, (i,n)=>st.textContent="Ищу штрихкод или QR-код… "+i+"/"+n).catch(e=>{ console.warn(e); return []; });
+        const codes=await decodeCodes(file, (i,n)=>st.textContent="Ищу штрихкод или QR-код… "+i+"/"+n, items).catch(e=>{ console.warn(e); return []; });
         if(codes.length){ how="по коду"; found=fromCodes(codes); }
       }
     } else {
-      const codes=await decodeCodes(file, (i,n)=>st.textContent="Ищу штрихкод или QR-код… "+i+"/"+n).catch(e=>{ console.warn(e); return []; });
+      const codes=await decodeCodes(file, (i,n)=>st.textContent="Ищу штрихкод или QR-код… "+i+"/"+n, items).catch(e=>{ console.warn(e); return []; });
       if(codes.length){ how="по коду"; found=fromCodes(codes); }
-      if(!found.length && mode!=="text"){
+      if((!found.length || (mode==="fn" && !fnNumbers(found).length)) && rm!=="text"){
         st.textContent="Код не найден, распознаю текст…";
         let pass="";
-        found=await recognizeText(file, mode, (p,i,n)=>{ if(n) pass=n>1?" (попытка "+i+" из "+n+")":""; st.textContent="Распознаю текст… "+p+"%"+pass; });
+        found=found.concat(await recognizeText(file, rm, (p,i,n)=>{ if(n) pass=n>1?" (попытка "+i+" из "+n+")":""; st.textContent="Распознаю текст… "+p+"%"+pass; }, items));
         how="по тексту";
       }
     }
-    st.textContent = found.length ? "Найдено "+how+(found.length>1?" — нажмите, чтобы выбрать:":":")
+    if(mode==="fn"){ const fn=fnNumbers(found.concat(items.map(x=>x.t), ml ? (ml.codes||[]).concat((ml.lines||[]).map(l=>l.t)) : [])); if(fn.length) found=fn; }
+    st.textContent = found.length ? "Найдено "+how+(found.length>1?" — нажмите на рамку или номер, чтобы выбрать:":":")
                                   : (mode==="text" ? "Штрихкод/QR-код не найден — снимите ближе и ровнее." : "Ничего не распознано, введите вручную.");
-    if(!found.length) keepMiss(file, mode, st);
+    if(!found.length) keepMiss(file, rm, st);
+    // рамки: строка или код, в которых есть найденное значение
+    const seen=new Set(), groups=[];
+    items.forEach(x=>{ const fs=found.filter(f=>normCode(x.t).includes(normCode(f))); if(!fs.length) return;
+      const b=x.b.map(v=>Math.max(0,Math.min(1,v))), key=b.map(v=>v.toFixed(3)).join(",");
+      if(b[2]-b[0]<.005 || b[3]-b[1]<.005 || seen.has(key)) return; seen.add(key); groups.push({b, fs}); });
     let sel=new Set(mode==="digits"?found:found.slice(0,1));
-    const draw=()=>{ ch.innerHTML=found.map(f=>`<button class="chip ${sel.has(f)?"on":""}" data-f="${esc(f)}">${esc(f)}</button>`).join(""); res.value=[...sel].join(mode==="digits"?", ":""); };
-    ch.onclick=e=>{ const f=e.target.dataset.f; if(!f) return; if(mode==="digits"){ sel.has(f)?sel.delete(f):sel.add(f); } else sel=new Set([f]); draw(); };
+    const pick=fs=>{ if(mode==="digits"){ const all=fs.every(f=>sel.has(f)); fs.forEach(f=>all?sel.delete(f):sel.add(f)); } else sel=new Set([fs[0]]); draw(); };
+    const draw=()=>{
+      ch.innerHTML=found.map(f=>`<button class="chip ${sel.has(f)?"on":""}" data-f="${esc(f)}">${esc(f)}</button>`).join("");
+      marks.innerHTML=groups.map((g,i)=>`<button class="mark ${g.fs.some(f=>sel.has(f))?"on":""}" data-g="${i}" style="left:${g.b[0]*100}%;top:${g.b[1]*100}%;width:${(g.b[2]-g.b[0])*100}%;height:${(g.b[3]-g.b[1])*100}%"><span>${esc(g.fs.join(", "))}</span></button>`).join("");
+      res.value=[...sel].join(mode==="digits"?", ":"");
+    };
+    ch.onclick=e=>{ const f=e.target.dataset.f; if(f) pick([f]); };
+    marks.onclick=e=>{ const m=e.target.closest("[data-g]"); if(m) pick(groups[+m.dataset.g].fs); };
     draw();
-  }catch(e){ console.error(e); st.textContent="Распознавание недоступно ("+e.message+"). Введите вручную."; keepMiss(file, mode, st); }
+  }catch(e){ console.error(e); st.textContent="Распознавание недоступно ("+e.message+"). Введите вручную."; keepMiss(file, rm, st); }
+}
+
+/* ================= Замена оборудования и ФН ================= */
+const FN_TYPES=["ФН-1.2 15 мес.","ФН-1.2 36 мес.","ФН-1.1М 15 мес.","ФН-1.1М 36 мес."];
+const allPlaces=()=>uniq(ref.places.concat(KKT_PLACES, VBRR_PLACES, act.equip.map(e=>e.place)));
+function kassaAt(place){ const m=String(place||"").match(/^(ККТ|ВБРР)\s+(\d)$/i); if(!m) return null;
+  return ref.kassy.find(k=>String(k.azs)===String(act.azs) && String(k.n)===m[2]) || null; }
+/* что стоит на месте сейчас: ККТ — заводской номер, ВБРР — терминал из справочника касс; иначе последняя замена в базе актов */
+function deviceAt(place){
+  const k=kassaAt(place);
+  if(k && /^ККТ/i.test(place) && k.zn) return {what:"ККТ", model:"Атол FPrint 22 ПТК", sn:k.zn};
+  if(k && /^ВБРР/i.test(place) && (k.model||k.sn)) return {what:"терминал", model:k.model||"", sn:k.sn||""};
+  const r=lastRepl(x=>x.kind==="equip" && x.place===place); if(r) return {what:r.what, model:r.newModel, sn:r.newSn};
+  return {what:/^ККТ/i.test(place)?"ККТ":/^ВБРР/i.test(place)?"терминал":"", model:"", sn:""};
+}
+/* самая свежая запись о замене в базе актов на этой АЗС */
+function lastRepl(test){
+  const list=acts.filter(a=>String(a.azs)===String(act.azs) && a.id!==act.id && (a.repl||[]).some(test)).sort((x,y)=>(y.date||"").localeCompare(x.date||"")||y.id-x.id);
+  return list.length ? list[0].repl.filter(test).pop() : null;
+}
+/* пломбы, установленные на этом месте последним актом по этой АЗС — их снимают сейчас */
+function lastSeals(place){
+  const a=acts.filter(x=>String(x.azs)===String(act.azs) && x.id!==act.id && x.equip.some(e=>e.place===place && e.on)).sort((x,y)=>(y.date||"").localeCompare(x.date||"")||y.id-x.id)[0];
+  return a ? a.equip.find(e=>e.place===place && e.on).on : "";
+}
+/* текущий ФН кассы: последняя замена в приложении; в справочнике касс колонка «ФН» — пометка о состоянии («норм/дата»), номер берётся, только если там 16 цифр */
+function fnAt(place){
+  const log=ref.fnLog.filter(r=>String(r.azs)===String(act.azs) && r.place===place).sort((x,y)=>(y.date||"").localeCompare(x.date||""))[0];
+  if(log) return log.fn;
+  const k=kassaAt(place), v=k ? String(k.fn||"").replace(/\s/g,"") : ""; return /^\d{16}$/.test(v) ? v : "";
+}
+function putEquip(place, off, on){
+  let i=act.equip.findIndex(e=>e.place===place);
+  if(i<0) i=act.equip.findIndex(e=>!e.place && !e.off && !e.on);
+  if(i<0){ act.equip.push({place:"",off:"",on:""}); i=act.equip.length-1; }
+  const e=act.equip[i]; e.place=place; if(off) e.off=off; if(on) e.on=on;
+}
+function putWork(text){
+  if(act.works.some(w=>w.trim()===text)) return;
+  const i=act.works.findIndex(w=>!w.trim()); if(i>=0) act.works[i]=text; else act.works.push(text);
+}
+function putMat(m){
+  if(m.sn && act.mats.some(x=>(x.sn||"").trim()===m.sn)) return;
+  const i=act.mats.findIndex(x=>!x.name.trim()); if(i>=0) act.mats[i]=m; else act.mats.push(m);
+}
+function putRepl(rec){ act.repl=(act.repl||[]).filter(r=>!(r.kind===rec.kind && r.place===rec.place)).concat(rec); }
+const clean=t=>t.replace(/\s+/g," ").trim();
+/* «Замена терминала»: родительный падеж названия; аббревиатуры (ККТ, ИБП) не меняются */
+function ofWhat(w){
+  w=String(w||"").trim(); const map={"системный блок":"системного блока","пин-пад":"пин-пада"};
+  if(map[w.toLowerCase()]) return map[w.toLowerCase()];
+  return /^[а-яё-]+[бвгджзклмнпрстфхцчшщ]$/.test(w) ? w+"а" : w;
+}
+const sealsText=t=>uniq(parseSeals(t)).join(", ");   // как в поле акта: без точки в конце (её добавляет печать)
+/* поле с кнопкой камеры внутри окна замены */
+const camField=(id, ph, mode)=>`<div class="top"><input id="${id}" placeholder="${ph}" ${mode==="fn"?'inputmode="numeric"':'autocapitalize="characters"'}><button class="btn icon cam" data-camto="${id}" data-mode="${mode}" title="Распознать камерой">📷</button></div>`;
+function bindCams(bg){
+  bg.addEventListener("click",e=>{ const b=e.target.closest("[data-camto]"); if(!b) return;
+    const inp=bg.querySelector("#"+b.dataset.camto), mode=b.dataset.mode;
+    scan(mode, v=>{ inp.value = mode==="digits" ? sealsText([inp.value].concat(v).join(", ")) : v[0]; inp.dispatchEvent(new Event("input")); }); });
+}
+function afterRepl(msg){ saveAct(); renderAct(); toast(msg); }
+
+function replaceEquipSheet(){
+  const places=allPlaces();
+  const start=(act.equip.find(e=>e.place)||{}).place || places[0] || "";
+  const bg=sheet("Замена оборудования", `<div class="bd"><div class="pad">
+    <label style="margin-top:0">Место установки</label><select id="rpPlace">${places.map(p=>`<option ${p===start?"selected":""}>${esc(p)}</option>`).join("")}</select>
+    <label>Что меняется</label><input id="rpWhat" list="rpWhats" placeholder="терминал, ККТ, принтер, ИБП…">
+    <datalist id="rpWhats">${["ККТ","терминал","принтер","отрезчик","ИБП","сканер","пин-пад","монитор","системный блок"].map(x=>`<option>${x}</option>`).join("")}</datalist>
+    <div class="repl"><b>Было</b>
+      <label>Модель</label><input id="rpOldModel" list="rpModels">
+      <label>Серийный номер</label>${camField("rpOldSn","s/n снятого","serial")}</div>
+    <div class="repl"><b>Стало</b>
+      <label>Модель</label><input id="rpNewModel" list="rpModels">
+      <label>Серийный номер</label>${camField("rpNewSn","s/n установленного","serial")}</div>
+    <datalist id="rpModels">${ref.models.map(m=>`<option>${esc(m)}</option>`).join("")}</datalist>
+    <label>Сняты пломбы</label>${camField("rpOff","номера снятых пломб","digits")}
+    <label>Установлены пломбы</label>${camField("rpOn","номера установленных пломб","digits")}
+    <div class="hint" id="rpHint"></div>
+    <div class="btns"><button class="btn pri" id="rpGo" style="flex:1">Заполнить акт</button></div>
+  </div></div>`);
+  bindCams(bg);
+  const $b=q=>bg.querySelector(q);
+  const fill=()=>{ const pl=$b("#rpPlace").value, d=deviceAt(pl);
+    $b("#rpWhat").value=d.what; $b("#rpOldModel").value=d.model; $b("#rpOldSn").value=d.sn; $b("#rpNewModel").value=d.model; $b("#rpNewSn").value="";
+    $b("#rpOff").value=lastSeals(pl); $b("#rpOn").value="";
+    $b("#rpHint").textContent=d.sn ? "«Было» и снятые пломбы подставлены из справочника и прошлых актов — проверьте." : ""; };
+  $b("#rpPlace").onchange=fill; fill();
+  $b("#rpGo").onclick=()=>{
+    const g=id=>$b(id).value.trim(), pl=g("#rpPlace"), what=g("#rpWhat")||"оборудования", nm=g("#rpNewModel"), ns=g("#rpNewSn").toUpperCase(), om=g("#rpOldModel"), os=g("#rpOldSn").toUpperCase();
+    if(!pl) return toast("Выберите место установки");
+    if(!nm) return toast("Укажите модель установленного оборудования");
+    if(!ns && !confirm("Серийный номер нового оборудования не указан. Заполнить акт без него?")) return;
+    if(os && ns && normCode(os)===normCode(ns)) return alert("Серийные номера снятого и установленного совпадают — проверьте.");
+    putEquip(pl, sealsText(g("#rpOff")), sealsText(g("#rpOn")));
+    putWork(clean(`Замена ${ofWhat(what)} ${om}${os?" s/n "+os:""} на ${nm}${ns?" s/n "+ns:""}`));
+    putMat({name:nm, qty:"1", unit:"шт", sn:ns});
+    putRepl({kind:"equip", place:pl, what, oldModel:om, oldSn:os, newModel:nm, newSn:ns});
+    act.forms.vr=true; act.forms.pl=true; if(/^ВБРР/i.test(pl)) act.forms.vbrr=true; if(/^ККТ/i.test(pl)) act.forms.kkt=true;
+    bg.remove(); afterRepl("Акт заполнен: замена "+ofWhat(what));
+  };
+}
+
+function replaceFnSheet(){
+  const kk=ref.kassy.filter(k=>String(k.azs)===String(act.azs) && k.n).map(k=>"ККТ "+k.n);
+  const places=uniq(kk.concat(KKT_PLACES));
+  const start=(act.equip.find(e=>/^ККТ/i.test(e.place))||{}).place || places[0];
+  const bg=sheet("Замена ФН", `<div class="bd"><div class="pad">
+    <label style="margin-top:0">Касса</label><select id="fnPlace">${places.map(p=>`<option ${p===start?"selected":""}>${esc(p)}</option>`).join("")}</select>
+    <div class="hint" id="fnKkt"></div>
+    <label>Старый ФН №</label>${camField("fnOld","16 цифр","fn")}
+    <label>Новый ФН №</label>${camField("fnNew","16 цифр — штрихкод на коробке ФН","fn")}
+    <label>Тип ФН</label><input id="fnType" list="fnTypes" value="${esc(settings.fnType||FN_TYPES[0])}"><datalist id="fnTypes">${FN_TYPES.map(x=>`<option>${x}</option>`).join("")}</datalist>
+    <label>Сняты пломбы</label>${camField("fnOff","номера снятых пломб","digits")}
+    <label>Установлены пломбы</label>${camField("fnOn","номера установленных пломб","digits")}
+    <details class="drop"><summary>Памятка после замены ФН</summary><ol class="hint" style="padding-left:18px">
+      <li>Перед заменой — отчёт о закрытии ФН на старом накопителе (все документы должны уйти в ОФД).</li>
+      <li>Регистрация нового ФН: отчёт об изменении параметров регистрации, причина «замена ФН»; затем перерегистрация ККТ в ЛК ФНС или через ОФД.</li>
+      <li>Проверить, что чеки уходят в ОФД; отчёт о перерегистрации — в акт или заявку.</li>
+      <li>Старый ФН хранится 5 лет — передайте его по принадлежности.</li></ol></details>
+    <div class="btns"><button class="btn pri" id="fnGo" style="flex:1">Заполнить акт</button></div>
+  </div></div>`);
+  bindCams(bg);
+  const $b=q=>bg.querySelector(q);
+  const fill=()=>{ const pl=$b("#fnPlace").value, k=kassaAt(pl);
+    $b("#fnKkt").textContent=k ? ["Атол FPrint 22 ПТК", k.zn&&"ЗН "+k.zn, k.rn&&"РН "+k.rn].filter(Boolean).join(" · ") : "Касса не найдена в справочнике касс этой АЗС";
+    $b("#fnOld").value=fnAt(pl); $b("#fnOff").value=lastSeals(pl); };
+  $b("#fnPlace").onchange=fill; fill();
+  $b("#fnGo").onclick=()=>{
+    const g=id=>$b(id).value.trim(), pl=g("#fnPlace"), oldFn=g("#fnOld").replace(/\s/g,""), newFn=g("#fnNew").replace(/\s/g,""), type=g("#fnType");
+    if(!newFn) return toast("Укажите номер нового ФН");
+    if(!/^\d{16}$/.test(newFn) && !confirm("Номер ФН обычно из 16 цифр, а введено: «"+newFn+"». Всё равно заполнить акт?")) return;
+    if(oldFn && oldFn===newFn) return alert("Номера старого и нового ФН совпадают — проверьте.");
+    const k=kassaAt(pl), dev=[pl, k&&k.zn?"(Атол FPrint 22 ПТК, ЗН:"+k.zn+")":""].join(" ");
+    putEquip(pl, sealsText(g("#fnOff")), sealsText(g("#fnOn")));
+    putWork(clean(`Замена ФН на ${dev}: ФН${oldFn?" № "+oldFn:""} заменён на ФН № ${newFn}`));
+    putMat({name:"Фискальный накопитель "+type, qty:"1", unit:"шт", sn:newFn});
+    putRepl({kind:"fn", place:pl, oldFn, newFn, type});
+    settings.fnType=type; store.set("settings",settings);
+    act.forms.vr=true; act.forms.pl=true; act.forms.kkt=true;
+    bg.remove(); afterRepl("Акт заполнен: замена ФН");
+  };
+}
+
+/* замены из акта → справочник (при сохранении акта в базу). Справочник касс меняется, только если это самый свежий акт по АЗС */
+function applyRepl(a){
+  if(!(a.repl||[]).length) return;
+  const newest=!acts.some(x=>x.id!==a.id && String(x.azs)===String(a.azs) && (x.date||"")>(a.date||""));
+  a.repl.forEach(r=>{
+    const k=ref.kassy.find(x=>String(x.azs)===String(a.azs) && ("ККТ "+x.n===r.place || "ВБРР "+x.n===r.place));
+    if(r.kind==="fn"){
+      ref.fnLog=ref.fnLog.filter(x=>!(x.actId===a.id && x.place===r.place));
+      ref.fnLog.push({azs:a.azs, place:r.place, fn:r.newFn, old:r.oldFn, type:r.type, date:a.date, req:a.req, actId:a.id});
+    }
+    if(r.kind==="equip"){
+      if(r.oldSn){ const old=ref.equipBase.filter(e=>e.sn===r.oldSn && String(e.azs)===String(a.azs));
+        if(!old.length) ref.equipBase.push({azs:a.azs, model:r.oldModel, sn:r.oldSn, date:"", req:"", place:r.place, removed:a.date, removedReq:a.req});
+        else old.forEach(e=>{ e.removed=a.date; e.removedReq=a.req; }); }
+      const e=r.newSn && ref.equipBase.find(x=>x.sn===r.newSn && String(x.azs)===String(a.azs));
+      if(e){ e.place=r.place; delete e.removed; delete e.removedReq; }
+      else if(r.newSn) ref.equipBase.unshift({azs:a.azs, model:r.newModel, sn:r.newSn, date:a.date, req:a.req, place:r.place});
+      if(k && newest){ if(/^ККТ/i.test(r.place) && r.newSn) k.zn=r.newSn; if(/^ВБРР/i.test(r.place)){ k.model=r.newModel; if(r.newSn) k.sn=r.newSn; } }
+    }
+  });
+}
+/* срок ФН: дата замены + 13/15/36 месяцев по типу */
+function fnExpiry(r){ const m=/36/.test(r.type)?36:/13/.test(r.type)?13:15, d=new Date(r.date+"T00:00:00"); if(isNaN(d)) return null; d.setMonth(d.getMonth()+m); return d; }
+const isoDay=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+/* последние замены ФН по каждой кассе */
+function fnCurrent(){
+  const m=new Map();
+  ref.fnLog.slice().sort((x,y)=>(x.date||"").localeCompare(y.date||"")).forEach(r=>m.set(r.azs+"|"+r.place, r));
+  return [...m.values()].map(r=>{ const e=fnExpiry(r); return Object.assign({}, r, {exp:e?isoDay(e):"", left:e?Math.round((e-new Date())/864e5):1e9}); }).sort((x,y)=>x.left-y.left);
+}
+function renderFnInfo(){
+  const cur=fnCurrent(), soon=cur.filter(r=>r.left<=31);
+  $("#fnWarn").innerHTML=soon.map(r=>`<div class="fnwarn">⚠ АЗС ${esc(r.azs)}, ${esc(r.place)} — ФН № ${esc(r.fn)} ${r.left<0?"<b>срок истёк</b> "+esc(fmtDate(r.exp)):"истекает "+esc(fmtDate(r.exp))+" (через "+r.left+" дн.)"}</div>`).join("");
+  $("#fnList").innerHTML=cur.length ? `<details class="drop"><summary>ФН: замены и сроки (${cur.length})</summary>${cur.map(r=>`<div class="li"><div><b>АЗС ${esc(r.azs)}, ${esc(r.place)}</b> — ФН № ${esc(r.fn)}
+      <div class="muted">${esc(r.type||"")} · установлен ${esc(fmtDate(r.date))} · до ${esc(fmtDate(r.exp))}${r.old?" · прежний № "+esc(r.old):""}</div></div></div>`).join("")}</details>` : "";
+}
+/* поиск номера в справочниках (касса, оборудование, журнал ФН) — показывается над актами в «Базе» */
+function refHits(q){
+  q=normCode(q); if(q.length<4) return [];
+  const has=v=>v && normCode(v).includes(q), out=[];
+  ref.kassy.forEach(k=>{ [["ЗН ККТ",k.zn],["РН",k.rn],["ФН",/^\d{16}$/.test(String(k.fn||"").replace(/\s/g,""))?k.fn:""],["терминал s/n",k.sn]].forEach(([n,v])=>{ if(has(v)) out.push(`АЗС ${k.azs}, касса ${k.n} — ${n} ${v}`); }); });
+  ref.equipBase.forEach(e=>{ if(has(e.sn)) out.push(`АЗС ${e.azs}${e.place?", "+e.place:""} — ${e.model} s/n ${e.sn}${e.removed?" (снят "+fmtDate(e.removed)+")":""}`); });
+  ref.fnLog.forEach(r=>{ if(has(r.fn)) out.push(`АЗС ${r.azs}, ${r.place} — ФН № ${r.fn} установлен ${fmtDate(r.date)}`); if(has(r.old)) out.push(`АЗС ${r.azs}, ${r.place} — ФН № ${r.old} снят ${fmtDate(r.date)}`); });
+  return uniq(out);
 }
 
 /* ================= Нераспознанные фото: хранятся в IndexedDB (в localStorage не поместятся), выгружаются в ZIP ================= */
@@ -1135,6 +1361,7 @@ function learn(){
     if(sn && !ref.equipBase.some(e=>e.sn===sn && String(e.azs)===String(act.azs)))
       ref.equipBase.unshift({azs:act.azs, model:name, sn, date:act.date, req:act.req});
   });
+  applyRepl(act);
   if(settings.autoSeal){
     const used=usedSeals(), before=ref.seals.length;
     ref.seals=ref.seals.filter(s=>!used.has(s));
@@ -1146,6 +1373,7 @@ function repeatAct(src){
   const a=JSON.parse(JSON.stringify(src));
   a.id=Date.now(); a.date=today(); a.req=""; Object.assign(a, nowTimes()); delete a.saved;
   a.equip.forEach(e=>{ e.off=""; e.on=""; });
+  delete a.repl;   // замены оборудования и ФН относятся к своему акту
   a.mats.forEach(m=>{ if(m.sn!=null) m.sn=""; });
   return a;
 }
@@ -1160,8 +1388,11 @@ function mailState(a){
 function renderDb(){
   const q=$("#dbSearch").value.toLowerCase();
   const list=acts.slice().sort((a,b)=>(b.date||"").localeCompare(a.date||"") || b.id-a.id)
-    .filter(a=>!q || JSON.stringify([a.azs,a.req,a.desc,a.works,a.equip,a.mats,fmtDate(a.date)]).toLowerCase().includes(q));
+    .filter(a=>!q || JSON.stringify([a.azs,a.req,a.desc,a.works,a.equip,a.mats,a.repl||[],fmtDate(a.date)]).toLowerCase().includes(q));
   $("#dbCount").textContent=acts.length ? "всего "+acts.length : "";
+  renderFnInfo();
+  const hits=refHits(q);
+  $("#dbRef").innerHTML=hits.length ? `<div class="refhits"><b>В справочниках:</b>${hits.slice(0,20).map(h=>`<div>${esc(h)}</div>`).join("")}</div>` : "";
   $("#dbList").innerHTML = list.map(a=>{ const az=azsOf(a.azs);
     return `<div class="li" data-id="${a.id}"><div><b>${esc(fmtDate(a.date))} · ${esc(a.azs)} ${esc(az.type||"")}</b> ${esc(a.req)}
       <div class="muted">${esc(a.works.filter(Boolean).join("; ")||a.desc||"—")}</div>${mailState(a)}</div>
@@ -1178,7 +1409,9 @@ function bindDb(){
     if(b.dataset.signed!=null){   // подписанный акт из ответа на письмо
       const err=NATIVE && Android.openSigned ? Android.openSigned(b.dataset.signed) : "файл лежит в «Загрузки/АЗС» на телефоне";
       if(err) alert("Не удалось открыть «"+b.dataset.signed+"»: "+err); return; }
-    if(b.dataset.rm!=null){ if(confirm("Удалить акт "+a.azs+" "+(a.req||"")+" из базы?")){ acts=acts.filter(x=>x!==a); saveActs(); renderDb(); } return; }
+    if(b.dataset.rm!=null){ if(confirm("Удалить акт "+a.azs+" "+(a.req||"")+" из базы?")){ acts=acts.filter(x=>x!==a); saveActs();
+      const n=ref.fnLog.length; ref.fnLog=ref.fnLog.filter(r=>r.actId!==a.id); if(n!==ref.fnLog.length) saveRef();   // замена ФН из этого акта — тоже
+      renderDb(); } return; }
     if(act && actHasContent(act) && !acts.some(x=>x.id===act.id)) saveToDb();
     act = b.dataset.rep!=null ? repeatAct(a) : JSON.parse(JSON.stringify(a));
     saveAct(); renderAct(); go("act"); if(b.dataset.rep!=null) toast("Создан новый акт по образцу");
@@ -1524,7 +1757,7 @@ function renderEquipBase(){
   sel.innerHTML=`<option value="*">Все АЗС</option>`+uniq(ref.azs.map(a=>String(a.num)).concat(ref.equipBase.map(e=>String(e.azs)))).map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join("");
   sel.value=cur;
   const rows=ref.equipBase.map((e,i)=>({e,i})).filter(o=>sel.value==="*"||String(o.e.azs)===sel.value);
-  $("#eqbList").innerHTML=rows.map(({e,i})=>`<div class="li"><div><b>${esc(e.model)}</b> s/n:${esc(e.sn)}<div class="muted">АЗС ${esc(e.azs)}${e.date?" · "+fmtDate(e.date):""}${e.req?" · "+esc(e.req):""}</div></div><button class="btn icon del" data-rmeq="${i}">✕</button></div>`).join("")||`<p class="muted">Нет записей</p>`;
+  $("#eqbList").innerHTML=rows.map(({e,i})=>`<div class="li"><div><b>${esc(e.model)}</b> s/n:${esc(e.sn)}<div class="muted">АЗС ${esc(e.azs)}${e.place?" · "+esc(e.place):""}${e.date?" · "+fmtDate(e.date):""}${e.req?" · "+esc(e.req):""}${e.removed?` · <span style="color:var(--danger)">снят ${esc(fmtDate(e.removed))}${e.removedReq?" ("+esc(e.removedReq)+")":""}</span>`:""}</div></div><button class="btn icon del" data-rmeq="${i}">✕</button></div>`).join("")||`<p class="muted">Нет записей</p>`;
 }
 function renderFio(){
   const f=FIO();
@@ -1893,6 +2126,9 @@ function showAbout(){
         <li>Вкладка «Акт»: АЗС, дата, номер заявки, описание (▦ — считать штрихкод/QR заявки), время прибытия и убытия (в новом акте убытие — текущее время, прибытие — на 2 часа раньше; оба можно исправить, 🕑 — снова поставить от текущего времени), километраж.</li>
         <li>«Оборудование и пломбы»: место установки, снятые и установленные пломбы и серийные номера — вручную или кнопкой 📷 (фото пломбы, наклейки, штрихкода или QR распознаётся без интернета).</li>
         <li>Работы и расходный материал — из списков или вручную.</li>
+        <li><b>«🔁 Замена оборудования»</b> и <b>«💾 Замена ФН»</b> (в «Оборудовании и пломбах») заполняют акт сами: работу, расходный материал с серийным номером, место и пломбы, нужные акты. «Было» (модель, s/n, номер старого ФН) и снятые пломбы подставляются из справочника касс и прошлых актов; новые номера — вручную или 📷. После сохранения акта справочник обновляется: новое оборудование и ФН записываются за кассой, снятое отмечается «снят».</li>
+        <li>Распознавание с фото отмечает найденные номера и коды <b>рамками прямо на снимке</b>: зелёная — выбрано, жёлтая — найдено, нажатие на рамку выбирает номер. Для ФН ищутся номера из 16 цифр (штрихкод на коробке ФН или текст).</li>
+        <li>«База» напоминает о сроке ФН за месяц до окончания (по дате замены и типу ФН); поиск по номеру (s/n, ЗН, РН, ФН) находит и акты, и записи справочников.</li>
       </ol>
       <h4>Печать и отправка</h4>
       <ol>

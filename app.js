@@ -29,8 +29,9 @@ const DEFAULT_SETTINGS = {
   gsmRate: "12.3",             // л на 100 км
   gsmOrg: "ООО ИК «СИБИНТЕК» филиал «Макрорегион-Юг»",
   gsmDept: "Сектор ИТ-сервисов Инженерно-технической службы Краснодар Краснодарского РПУ",
-  gsmBoss: "",                 // ФИО начальника — руководитель СП в «Отчёте»
-  gsmRep: "", gsmProxy: "",    // «Акт ТС»: работодатель в лице (ФИО) и доверенность
+  gsmBoss: "", gsmBossPos: "Начальник отдела",   // руководитель СП: подписывает маршрутные листы и «Отчёт»
+  gsmRep: "", gsmProxy: "",    // работодатель (другой человек): «Акт ТС» — в лице (ФИО полностью) по доверенности
+  gsmMailTo: "",               // куда отправлять отчёт по ГСМ (кнопка «Сформировать и отправить»)
   gsmPark: "",                 // место парковки ТС — начало и конец маршрута
   gsmStart: {}, gsmEnd: {},    // остаток ГСМ по месяцам: введённый на начало и рассчитанный на конец
   replyTo: "",   // куда АЗС отправляет подписанные акты
@@ -1197,7 +1198,7 @@ function mailWhy(e){
 window.onMail=(id,err,res)=>{ const p=mailWait[id]; if(!p) return; delete mailWait[id]; err?p.fail(new Error(err)):p.ok(res); };
 function mailCall(kind, p, name){
   return new Promise((ok,fail)=>{ const id="e"+Date.now()+Math.random(); mailWait[id]={ok,fail};
-    kind==="send" ? Android.mailSend(id, name, JSON.stringify(p)) : Android.mailCheck(id, JSON.stringify(p)); });
+    kind==="send" ? Android.mailSend(id, name, JSON.stringify(p)) : kind==="files" ? Android.mailSendFiles(id, JSON.stringify(p)) : Android.mailCheck(id, JSON.stringify(p)); });
 }
 /* отметка в акте и в его копии в базе */
 function markAct(id, patch){
@@ -1482,6 +1483,7 @@ function genPos(pos){
     return /[бвгджзклмнпрстфхцчшщ]$/.test(w) ? w+"а" : w;
   }).join(" ");
 }
+const bossPos=()=>String(settings.gsmBossPos||"").trim() || "Руководитель СП";
 /* текст «Акта ТС»: организация, представитель и ФИО работника — из «Данные → Исполнитель» */
 function gsmActText(){
   const org=settings.org||"", F=fioForms(settings.fio||""), male=!/(на|кызы)$/.test(F.full), rep=String(settings.gsmRep||"").trim();
@@ -1504,19 +1506,21 @@ function gsmPages(G){
           L:tripKm(t), M:fmtN(tripKm(t)*G.rate/100), N:sign ? {sign:signMid(0, colsW("мл №1",13,14))} : ""}
         : {A:i+1, C:"8:00", D:"0", F:"17:00", G:"0", L:"0", M:"0,00"}}],
       cells:()=>({A1:"    Маршрутный лист № "+x.w, A2:"на период "+fmtDate(x.fromIso)+" - "+fmtDate(x.toIso), A3:gsmHead(),
-        E14:fmtN(G.start), E15:fmtN(x.km), E16:fmtN(x.liters), E17:fmtN(x.end), M15:String(G.rate).replace(".",","), O17:""})}, null)});
+        E14:fmtN(G.start), E15:fmtN(x.km), E16:fmtN(x.liters), E17:fmtN(x.end), M15:String(G.rate).replace(".",","), O17:"",
+        B19:"Руководитель СП:     "+bossPos().padEnd(16)+"                _________________                  "+(settings.gsmBoss||"").trim()})}, null)});
   });
   const [y,m]=G.month.split("-").map(Number), last=new Date(y,m,0).getDate(), next=m===12 ? dIso(y+1,1,1) : dIso(y,m+1,1);
   pages.push({html:renderSheet({sheet:"Акт ТС", key:"gsmAct", rowspan:true, blocks:[], cells:()=>({
     A10:gsmActText(), A5:"1 "+MONTHS[m-1]+" "+y+" г.", A13:"Марка/модель: "+String(settings.carModel||"").toUpperCase(), A14:"Гос. рег. Знак:  "+(settings.carPlate||""),
-    A15:"В период: "+fmtDate(dIso(y,m,1))+" - "+fmtDate(dIso(y,m,last)), G19:fmtN(G.total)})}, null)});
+    A15:"В период: "+fmtDate(dIso(y,m,1))+" - "+fmtDate(dIso(y,m,last)), G19:fmtN(G.total),
+    A23:"Работодатель__________ "+(String(settings.gsmRep||"").trim() ? fioForms(settings.gsmRep).short : "")})}, null)});
   const used=G.weeks.filter(x=>x.trips.length).map(x=>x.w);
   pages.push({html:renderSheet({sheet:"Отчёт", key:"gsmRep", rowspan:true, blocks:[], cells:()=>{
     const c={B3:MONTHS_NOM[m-1]+" "+y+" г.", A4:"Ф.И.О. Работника: "+(settings.fio||""), A5:"Марка автомобиля: "+(settings.carModel||""),
       A6:"Регистрационный знак:  "+(settings.carPlate||""), C14:String(G.total),
       A16:"Приложение: маршрутные листы №№ "+(used.length?used:[1]).join(","),
       A19:FIO().short+"  /__________________/   "+fmtDate(next)+"г.",
-      A24:"  Руководитель СП  /________________/    "+(settings.gsmBoss||"")+"       / «____» ________ "+y+" год."};
+      A24:"  "+bossPos()+"  /________________/    "+(settings.gsmBoss||"").trim()+"       / «____» ________ "+y+" год."};
     G.weeks.forEach((x,i)=>{ c["A"+(9+i)]=x.empty ? "" : fmtDate(x.fromIso)+" - "+fmtDate(x.toIso); c["C"+(9+i)]=x.km ? String(x.km) : ""; });
     return c; }}, null)});
   refuels(G.month).forEach(r=>{ if(r.photo) pages.push({photo:true, html:`<div class="page" style="padding:48px 60px;font-family:Arial,sans-serif">
@@ -1551,28 +1555,85 @@ async function pagesToPdf(pages){
 }
 const gsmName=(month,prefix)=>{ const [y,m]=month.split("-"); return prefix+"_"+m+"_"+y.slice(2); };
 let gsmBusy=false;
+/* отчёт PDF (маршрутные листы, акт ТС, отчёт, чеки); null — пользователь отказался */
+async function buildGsmPdf(month){
+  const G=gsmModel(month);
+  if(!G.trips.length && !confirm("За этот месяц в базе нет поездок. Сформировать пустой отчёт?")) return null;
+  const over=G.weeks.filter(x=>x.trips.length>7);
+  if(over.length) toast("В маршрутном листе № "+over.map(x=>x.w).join(", ")+" больше 7 поездок — строки добавлены");
+  if(!G.trips.every(t=>t.km)) toast("Не у всех АЗС указано расстояние — пробег 0");
+  toast("Готовлю отчёт…");
+  const blob=await pagesToPdf(gsmPages(G));
+  settings.gsmEnd=Object.assign({}, settings.gsmEnd, {[month]:Math.round(G.end*100)/100}); store.set("settings",settings);
+  return new File([blob], gsmName(month, String(settings.fio||"Отчёт").split(/\s+/)[0])+".pdf", {type:"application/pdf"});
+}
 async function makeGsmPdf(){
   if(gsmBusy) return; gsmBusy=true;
   try{
-    const month=$("#gsmMonth").value||monthNow(), G=gsmModel(month);
-    if(!G.trips.length && !confirm("За этот месяц в базе нет поездок. Сформировать пустой отчёт?")) return;
-    const over=G.weeks.filter(x=>x.trips.length>7);
-    if(over.length) toast("В маршрутном листе № "+over.map(x=>x.w).join(", ")+" больше 7 поездок — строки добавлены");
-    if(!G.trips.every(t=>t.km)) toast("Не у всех АЗС указано расстояние — пробег 0");
-    toast("Готовлю отчёт…");
-    const blob=await pagesToPdf(gsmPages(G));
-    settings.gsmEnd=Object.assign({}, settings.gsmEnd, {[month]:Math.round(G.end*100)/100}); store.set("settings",settings);
-    const file=new File([blob], gsmName(month, String(settings.fio||"Отчёт").split(/\s+/)[0])+".pdf", {type:"application/pdf"});
+    const file=await buildGsmPdf($("#gsmMonth").value||monthNow()); if(!file) return;
     await saveBlob(file, file.name);
     if(NATIVE) toast("Сохранено: Загрузки/АЗС/"+file.name);
   } finally { gsmBusy=false; }
 }
-/* «Маршруты»: для каждой поездки дата и снимок маршрута её АЗС; .docx, альбомный A4 */
 async function makeRoutesDocx(){
-  const month=$("#gsmMonth").value||monthNow(), trips=gsmTrips(month), routes=ref.routes||{};
-  if(!trips.length) return alert("За этот месяц в базе нет поездок.");
+  const file=await buildRoutesDocx($("#gsmMonth").value||monthNow(), true); if(!file) return;
+  await saveBlob(file, file.name);
+  if(NATIVE) toast("Сохранено: Загрузки/АЗС/"+file.name);
+}
+/* одной кнопкой: отчёт PDF и маршруты DOCX → «Загрузки/АЗС» и письмо на адрес из «Данные → Исполнитель → Для отчёта по ГСМ» */
+async function sendGsm(){
+  if(gsmBusy) return;
+  const to=parseAddrs(settings.gsmMailTo);
+  if(!to.length){ alert("Укажите, куда отправлять отчёт: «Данные → Исполнитель → Для отчёта по ГСМ → Куда отправлять отчёт по ГСМ»."); return; }
+  const month=$("#gsmMonth").value||monthNow(), [y,m]=month.split("-").map(Number), period=MONTHS_NOM[m-1]+" "+y+" г.";
+  gsmBusy=true;
+  try{
+    const pdf=await buildGsmPdf(month); if(!pdf) return;
+    const docx=await buildRoutesDocx(month, false), files=[pdf].concat(docx?[docx]:[]);
+    for(const f of files) await saveBlob(f, f.name);
+    const subject="Отчёт по ГСМ за "+period+" — "+(FIO().short||"работник");
+    const text="Добрый день!\n\nВо вложении отчёт по ГСМ за "+period+": маршрутные листы, акт использования ТС, отчёт и чеки ("+pdf.name+")"+
+      (docx ? " и маршруты ("+docx.name+")" : "")+".\n\n"+[FIO().full, settings.pos].filter(Boolean).join(", ");
+    const size=files.reduce((a,f)=>a+f.size,0), mb=(size/1048576).toFixed(1).replace(".",",");
+    if(size>20*1048576 && !confirm("Файлы весят "+mb+" МБ — почта может не принять такое письмо. Всё равно отправить?")) return;
+    const mark=how=>{ settings.gsmSent=Object.assign({}, settings.gsmSent, {[month]:{at:new Date().toISOString(), to, how}}); store.set("settings",settings); renderGsm(); };
+    if(mailReady()){
+      const c=mailCfg();
+      if(!confirm("Отправить отчёт по ГСМ за "+period+" ("+files.map(f=>f.name).join(", ")+", "+mb+" МБ)\nс "+c.from+" на "+to.join(", ")+"?")) return;
+      toast("Отправляю отчёт…");
+      const att=[]; for(const f of files) att.push({name:f.name, mime:f.type, b64:await blobToB64(f)});
+      try{
+        await mailCall("files", {host:c.smtp.host, port:c.smtp.port, user:c.from, fromName:FIO().full||"", to, subject, text,
+          html:"<p>"+esc(text).replace(/\n\n/g,"</p><p>").replace(/\n/g,"<br>")+"</p>", files:att});
+        mark("app"); toast("Отчёт отправлен на "+to.join(", "));
+        return;
+      }catch(e){
+        if(!confirm("Не удалось отправить: "+mailWhy(e)+"\n\nОтправить через почтовое приложение?")) return;
+      }
+    }
+    if(NATIVE && Android.emailFiles){
+      const att=[]; for(const f of files) att.push({name:f.name, mime:f.type, b64:await blobToB64(f)});
+      const err=Android.emailFiles(JSON.stringify(att), to.join(", "), subject, text);
+      if(err) alert("Не удалось подготовить письмо: "+err); else mark("app-mail");
+      return;
+    }
+    // iPhone и браузер: «Поделиться» с обоими файлами, адрес — в буфер обмена
+    if(navigator.clipboard) navigator.clipboard.writeText(to.join(", ")).catch(()=>{});
+    if(navigator.canShare && navigator.canShare({files})){
+      await navigator.share({files, title:subject, text}).catch(e=>{ if(e.name!=="AbortError") throw e; });
+      toast("Адрес "+to.join(", ")+" скопирован — вставьте его в поле «Кому»"); mark("share");
+    } else {
+      location.href="mailto:"+to.join(",")+"?subject="+encodeURIComponent(subject)+"&body="+encodeURIComponent(text);
+      toast("Файлы сохранены — приложите их к письму вручную");
+    }
+  } finally { gsmBusy=false; }
+}
+/* «Маршруты»: для каждой поездки дата и снимок маршрута её АЗС; .docx, альбомный A4. ask — спросить, если нет снимков; null — нет поездок или отказ */
+async function buildRoutesDocx(month, ask){
+  const trips=gsmTrips(month), routes=ref.routes||{};
+  if(!trips.length){ if(ask) alert("За этот месяц в базе нет поездок."); return null; }
   const miss=uniq(trips.filter(t=>!routes[t.azs]).map(t=>t.azs));
-  if(miss.length && !confirm("Нет снимка маршрута для АЗС "+miss.join(", ")+" — эти поездки будут без картинки. Продолжить?")) return;
+  if(miss.length && ask && !confirm("Нет снимка маршрута для АЗС "+miss.join(", ")+" — эти поездки будут без картинки. Продолжить?")) return null;
   const zip=new JSZip(), media={}, X=s=>esc(s);
   let n=0, body="";
   for(const t of trips){
@@ -1593,9 +1654,7 @@ async function makeRoutesDocx(){
   zip.file("word/_rels/document.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${Object.values(media).map(M=>`<Relationship Id="${M.id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${M.file}"/>`).join("")}</Relationships>`);
   zip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>${body}<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="567" w:right="567" w:bottom="567" w:left="567" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`);
   const blob=await zip.generateAsync({type:"blob", mimeType:"application/vnd.openxmlformats-officedocument.wordprocessingml.document", compression:"DEFLATE"});
-  const file=new File([blob], gsmName(month,"Маршруты")+".docx", {type:blob.type});
-  await saveBlob(file, file.name);
-  if(NATIVE) toast("Сохранено: Загрузки/АЗС/"+file.name);
+  return new File([blob], gsmName(month,"Маршруты")+".docx", {type:blob.type});
 }
 /* фото (снимок маршрута, чек) — уменьшенная копия JPEG, чтобы данные приложения не разрастались */
 async function photoData(file, maxSide, q){
@@ -1670,6 +1729,8 @@ function renderGsm(){
   $("#fuelList").innerHTML = refuels(month).map(r=>`<div class="li" data-fuel="${r.id}" style="cursor:pointer"><div><b>${esc(fmtDate(r.date))}</b> · ${esc(fmtN(Number(r.liters)||0))} л <span class="muted">${r.photo?"чек есть":"без фото чека"}</span></div>
       <div class="acts"><button class="btn sm" data-fuelph="${r.id}" title="${r.photo?"Заменить":"Добавить"} фото чека">📷${r.photo?" заменить":" чек"}</button>
       <button class="ico del" data-rmfuel="${r.id}" title="Удалить">${ICON_TRASH}</button></div></div>`).join("") || `<p class="muted">Заправок нет.</p>`;
+  const sent=(settings.gsmSent||{})[month];
+  $("#gsmSent").textContent = sent ? "Отчёт за этот месяц отправлен "+fmtDate(missDay({date:sent.at}))+" на "+(sent.to||[]).join(", ")+(sent.how==="app"?"":" (через почтовое приложение — проверьте, что письмо ушло)") : "";
   $("#gsmInfo").textContent = "Поездок: "+G.trips.length+", пробег "+G.total+" км, расход "+fmtN(G.total*G.rate/100)+" л, заправлено "+fmtN(G.weeks.reduce((s,x)=>s+x.liters,0))+" л. Остаток на конец месяца: "+fmtN(G.end)+" л.";
 }
 let routeFor=null;
@@ -1745,6 +1806,7 @@ function bindGsm(){
     catch(err){ alert("Не удалось прочитать фото чека: "+err.message); } };
   $("#gsmPdf").onclick=()=>makeGsmPdf().catch(e=>{ console.error(e); alert("Не удалось сформировать отчёт: "+e.message); });
   $("#gsmDocx").onclick=()=>makeRoutesDocx().catch(e=>{ console.error(e); alert("Не удалось сформировать маршруты: "+e.message); });
+  $("#gsmSend").onclick=()=>sendGsm().catch(e=>{ gsmBusy=false; console.error(e); alert("Не удалось сформировать или отправить отчёт: "+e.message); });
 }
 
 /* ================= Данные ================= */
@@ -1781,7 +1843,7 @@ function renderAzsList(){
     || `<p class="muted">Список АЗС пуст.</p>`;
 }
 function renderData(){
-  ["fio","pos","dept","org","cust","mailTo","replyTo","carModel","carPlate","gsmRate","gsmOrg","gsmDept","gsmBoss","gsmRep","gsmProxy","gsmPark","mailFrom","mailSmtp","mailImap"].forEach(k=>$("#s-"+k).value=settings[k]||"");
+  ["fio","pos","dept","org","cust","mailTo","replyTo","carModel","carPlate","gsmRate","gsmOrg","gsmDept","gsmBoss","gsmBossPos","gsmRep","gsmProxy","gsmMailTo","gsmPark","mailFrom","mailSmtp","mailImap"].forEach(k=>$("#s-"+k).value=settings[k]||"");
   const ct=settings.contracts||{};
   $("#contracts").innerHTML=FORMS.map(f=>`<div class="top" style="margin-top:6px"><b style="flex:0 0 58px">${esc(f.title)}</b>
     <input data-cnum="${f.key}" placeholder="№ договора" value="${esc((ct[f.key]||{}).num||"")}">
@@ -1799,7 +1861,7 @@ function bindData(){
   $("#contracts").addEventListener("input",e=>{ const k=e.target.dataset.cnum||e.target.dataset.cdate; if(!k) return;
     const ct=settings.contracts=Object.assign({}, settings.contracts); ct[k]=Object.assign({num:"",date:""}, ct[k]);
     ct[k][e.target.dataset.cnum?"num":"date"]=e.target.value.trim(); store.set("settings",settings); });
-  ["fio","pos","dept","org","cust","mailTo","replyTo","carModel","carPlate","gsmRate","gsmOrg","gsmDept","gsmBoss","gsmRep","gsmProxy","gsmPark","mailFrom","mailSmtp","mailImap"].forEach(k=>$("#s-"+k).addEventListener("input",e=>{settings[k]=e.target.value; store.set("settings",settings); if(k==="fio") renderFio();}));
+  ["fio","pos","dept","org","cust","mailTo","replyTo","carModel","carPlate","gsmRate","gsmOrg","gsmDept","gsmBoss","gsmBossPos","gsmRep","gsmProxy","gsmMailTo","gsmPark","mailFrom","mailSmtp","mailImap"].forEach(k=>$("#s-"+k).addEventListener("input",e=>{settings[k]=e.target.value; store.set("settings",settings); if(k==="fio") renderFio();}));
   $("#s-gsmPark").addEventListener("input",e=>{   // вставленная ссылка на точку превращается в координаты
     const c=/^\s*https?:/i.test(e.target.value) && parkCoords(e.target.value);
     if(c){ e.target.value=settings.gsmPark=c.replace(",",", "); store.set("settings",settings); }
@@ -2139,10 +2201,11 @@ function showAbout(){
       </ol>
       <h4>Отчёт по ГСМ</h4>
       <ol>
-        <li>Один раз: «Данные → Исполнитель → Для отчёта по ГСМ» — ФИО начальника, работодатель в лице и доверенность, автомобиль, госномер, норма расхода, место парковки — кнопка «🗺 На карте» (ФИО, должность и организация — из полей исполнителя); расстояние до каждой АЗС в один конец — «Данные → АЗС».</li>
+        <li>Один раз: «Данные → Исполнитель → Для отчёта по ГСМ» — руководитель СП (должность и ФИО; подписывает маршрутные листы и отчёт), работодатель (другой человек: ФИО полностью и доверенность; подписывает акт использования ТС), куда отправлять отчёт, автомобиль, госномер, норма расхода, место парковки — кнопка «🗺 На карте» (ФИО, должность и организация — из полей исполнителя); расстояние до каждой АЗС в один конец — «Данные → АЗС».</li>
         <li>«Данные → Отчёт по ГСМ»: выберите месяц — поездки берутся из актов. Для каждой АЗС один раз: 📍 — точка АЗС на карте (координаты, чтобы маршрут шёл через неё), ↗ откроет маршрут в Яндекс Картах, сделайте снимок экрана и загрузите его кнопкой 🗺.</li>
         <li>Заправки по топливной карте: дата, литры, фото чека. Остаток на начало месяца переносится с прошлого отчёта, его можно исправить.</li>
         <li>«Отчёт PDF» — маршрутные листы, акт использования ТС, отчёт и чеки с вашей подписью; «Маршруты DOCX» — даты и снимки маршрутов.</li>
+        <li><b>«📨 Сформировать и отправить»</b> — одной кнопкой: оба файла сохраняются в ${NATIVE?"«Загрузки/АЗС»":"«Файлы»"} и уходят письмом на адрес «Куда отправлять отчёт по ГСМ»${NATIVE?" — из приложения, если настроена «Почта для отправки», иначе через почтовое приложение":" через «Поделиться» (адрес копируется — вставьте его в «Кому»)"}. Под кнопкой видно, когда отчёт за месяц уже отправлялся.</li>
       </ol>
       ${NATIVE?`<div class="warn"><b>⚠ Пароль приложения почты.</b> Он хранится только в этом телефоне в зашифрованном виде: в файл «Резервная копия», резервную копию Android (Google Диск) и перенос на новый телефон не попадает — на новом телефоне введите его заново. Указывайте только «пароль приложения», не основной пароль от почты; если телефон потерян, продан или сдан в ремонт — удалите этот пароль приложения в Яндекс ID → Безопасность → Пароли приложений (Gmail, Mail.ru — в своих настройках): письма из приложения перестанут отправляться, сама почта останется в безопасности.</div>`:""}
       <h4>База и данные</h4>

@@ -16,19 +16,19 @@ const DEFAULT_WORKS = [
   "Замена АКБ на ИБП "
 ];
 const DEFAULT_SETTINGS = {
-  fio: "Этмекчян Павел Борисович",
-  pos: "Ведущий специалист",
-  dept: "ИТС КРПУ",
-  org: "ООО ИК «СИБИНТЕК»",                        // организация исполнителя — во всех актах
-  cust: "АО «НК «Роснефть»-Кубаньнефтепродукт»",  // заказчик
+  fio: "",
+  pos: "",
+  dept: "",
+  org: "",   // организация исполнителя — во всех актах
+  cust: "",  // заказчик
   contracts: {},       // договоры по актам: {vr:{num,date}, pl:…, vbrr:…, kkt:…}; пусто — строка не печатается
   mailTo: "",          // кому отправлять акты всегда, кроме почты АЗС
   mailFrom: "", mailSmtp: "", mailImap: "", mailOn: true,   // своя почта для отправки из приложения (пароль — только в Android, см. Mailer.java)
   carModel: "",                // отчёт по ГСМ (заполняется в «Исполнителе»): автомобиль, норма расхода, шапка маршрутных листов
   carPlate: "",
   gsmRate: "12.3",             // л на 100 км
-  gsmOrg: "ООО ИК «СИБИНТЕК» филиал «Макрорегион-Юг»",
-  gsmDept: "Сектор ИТ-сервисов Инженерно-технической службы Краснодар Краснодарского РПУ",
+  gsmOrg: "",
+  gsmDept: "",
   gsmBoss: "", gsmBossPos: "Начальник отдела",   // руководитель СП: подписывает маршрутные листы и «Отчёт»
   gsmRep: "", gsmProxy: "",    // работодатель (другой человек): «Акт ТС» — в лице (ФИО полностью) по доверенности
   gsmMailTo: "",               // куда отправлять отчёт по ГСМ (кнопка «Сформировать и отправить»)
@@ -72,7 +72,9 @@ let backupTimer=null;
 function scheduleBackup(){
   if(!HAS_NATIVE_DATA || !Android.writeBackup) return;
   clearTimeout(backupTimer);
-  backupTimer=setTimeout(()=>{ try{ Android.writeBackup(JSON.stringify({ref,settings,acts,saved:new Date().toISOString()})); }catch(e){} }, 4000);
+  backupTimer=setTimeout(()=>{ try{
+    if(!ref.azs.length || !String(settings.fio||"").trim()) return;   // пустые данные не пишутся поверх прежней копии
+    Android.writeBackup(JSON.stringify({ref,settings,acts,saved:new Date().toISOString()})); }catch(e){} }, 4000);
 }
 
 /* ---------- ФИО исполнителя: из именительного падежа получаем «Фамилия И.О.» и родительный падеж ---------- */
@@ -148,6 +150,7 @@ function cleanImages(r, st){
     r.refuels=(Array.isArray(r.refuels)?r.refuels:[]).filter(x=>x && typeof x==="object").map(x=>Object.assign({}, x, {photo:safeImg(x.photo)}));
   }
 }
+const HAD_DATA = ["ref","settings","act","acts"].some(k=>store.get(k, null)!==null);   // приложение уже работало на этом телефоне
 let ref = store.get("ref", null) || defaultRef();
 let settings = Object.assign({}, DEFAULT_SETTINGS, store.get("settings", {}));
 cleanImages(ref, settings);
@@ -1195,6 +1198,8 @@ function mailWhy(e){
     : ["Нужен пароль приложения (не основной пароль от почты); в настройках почты должен быть включён доступ по IMAP и SMTP."];
   return "почта не приняла вход.\n\nПроверьте:\n"+steps.map((x,i)=>(i+1)+") "+x).join("\n")+"\n\nПотом введите пароль приложения заново.\n\n(Ответ сервера: "+m.replace(/^.*?\(/,"").replace(/\)$/,"")+")";
 }
+/* итог отправки из Java: {"id","dsn"} (до v3.35 — просто Message-ID) */
+function sentInfo(res){ try{ const r=JSON.parse(res); if(r && r.id) return {id:r.id, dsn:!!r.dsn}; }catch(e){} return {id:String(res||""), dsn:false}; }
 window.onMail=(id,err,res)=>{ const p=mailWait[id]; if(!p) return; delete mailWait[id]; err?p.fail(new Error(err)):p.ok(res); };
 function mailCall(kind, p, name){
   return new Promise((ok,fail)=>{ const id="e"+Date.now()+Math.random(); mailWait[id]={ok,fail};
@@ -1210,9 +1215,10 @@ async function sendDirect(to){
   if(!confirm("Отправить акт «"+subject+"» с "+c.from+"\nна "+to.join(", ")+"?")) return;
   toast("Отправляю письмо…");
   try{
-    await mailCall("send", {host:c.smtp.host, port:c.smtp.port, user:c.from, fromName:FIO().full||"", to, subject, text:body, html:mailHtml(), pdfName:actFileName()+".pdf"}, actFileName()+".pdf");
-    markAct(id, {mail:{sent:new Date().toISOString(), to, subject}, signed:null});
-    toast("Письмо отправлено на "+to.join(", "));
+    const r=sentInfo(await mailCall("send", {host:c.smtp.host, port:c.smtp.port, user:c.from, fromName:FIO().full||"", to, subject, text:body, html:mailHtml(), pdfName:actFileName()+".pdf"}, actFileName()+".pdf"));
+    markAct(id, {mail:{sent:new Date().toISOString(), to, subject, id:r.id, dsn:r.dsn}, signed:null});
+    toast("Письмо отправлено на "+to.join(", ")+(r.dsn ? " — отчёт о доставке придёт на вашу почту" : ""));
+    setTimeout(()=>checkReplies(false), 120000);   // отчёт о доставке обычно приходит за минуту-две
   }catch(e){
     if(confirm("Не удалось отправить письмо: "+mailWhy(e)+"\n\nОтправить через почтовое приложение?")) Android.emailPdf(actFileName()+".pdf", to.join(", "), subject, body);
   }
@@ -1259,21 +1265,82 @@ function mimeFiles(node, out=[]){
 const imapDate=d=>d.getDate()+"-"+["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][d.getMonth()]+"-"+d.getFullYear();
 let replyBusy=false;
 /* ответы на отправленные акты: письмо во «Входящих» с темой акта, не от себя, с PDF или фото → файл в «Загрузки/АЗС», отметка «подписан» */
+/* ---------- отчёты о доставке (DSN, RFC 3464) и возвраты ---------- */
+const DLV_DAYS=10;   // сколько дней после отправки ждать отчёт
+/* письма, по которым ещё ждём отчёт: акты и отчёты по ГСМ, отправленные из приложения */
+function dlvPending(){
+  const fresh=m=>m && m.id && (Date.now()-new Date(m.sent||m.at))<DLV_DAYS*864e5 && !dlvFinal(m);
+  return acts.filter(a=>fresh(a.mail)).map(a=>({msg:a.mail, save:dlv=>markAct(a.id, {mail:Object.assign({}, a.mail, {dlv})})}))
+    .concat(Object.entries(settings.gsmSent||{}).filter(([k,m])=>fresh(m)).map(([k,m])=>({msg:m, save:dlv=>{
+      settings.gsmSent=Object.assign({}, settings.gsmSent, {[k]:Object.assign({}, m, {dlv})}); store.set("settings",settings); }})));
+}
+/* по всем адресатам есть окончательный ответ (доставлено или нет); без DSN окончателен только возврат */
+function dlvFinal(m){ const d=m.dlv; if(!d) return false; const done=new Set(d.ok.concat(d.fail.map(x=>x.to)));
+  return m.dsn ? (m.to||[]).every(t=>done.has(t)) || d.fail.some(x=>!x.to) : d.fail.length>0; }
+const isReport=m=>m.type==="multipart/report" || /mailer-daemon|postmaster/i.test(m.headers.from||"");
+function mimeAll(node, out=[]){ out.push(node); node.parts.forEach(p=>mimeAll(p,out)); return out; }
+/* отчёт → {ok:[адреса], fail:[{to, why}], wait:[адреса]} */
+function parseDsn(m){
+  const r={ok:[], fail:[], wait:[]}, ds=mimeAll(m).filter(n=>n.type==="message/delivery-status");
+  ds.forEach(n=>String(n.data||"").replace(/\r/g,"").split(/\n\s*\n/).forEach(block=>{
+    const f={}; block.replace(/\n[ \t]+/g," ").split("\n").forEach(l=>{ const i=l.indexOf(":"); if(i>0) f[l.slice(0,i).trim().toLowerCase()]=l.slice(i+1).trim(); });
+    const to=parseAddrs(f["original-recipient"]||f["final-recipient"]||"")[0], act=(f.action||"").toLowerCase();
+    if(!to || !act) return;
+    if(/^(delivered|relayed|expanded)/.test(act)) r.ok.push(to);
+    else if(/^failed/.test(act)) r.fail.push({to, why:[f.status, String(f["diagnostic-code"]||"").replace(/^\s*smtp\s*;\s*/i,"")].filter(Boolean).join(" ").slice(0,200)});
+    else if(/^delayed/.test(act)) r.wait.push(to);
+  }));
+  if(!ds.length){   // возврат без стандартного отчёта — по теме
+    const subj=mimeWords(m.headers.subject||"");
+    if(/undeliver|не\s*доставлен|failure|failed|returned|ошибк|delivery status notification \(failure/i.test(subj)) r.fail.push({to:"", why:subj.slice(0,200)});
+    else if(/delivered|доставлено|успешн|success/i.test(subj)) r.ok.push("");
+  }
+  return r;
+}
+function dlvMerge(old, r, to){
+  const d=Object.assign({ok:[], fail:[], wait:[]}, old||{}), all=(to||[]);
+  r.ok.forEach(x=>{ (x ? [x] : all).forEach(t=>{ if(!d.ok.includes(t)) d.ok.push(t); }); });
+  r.fail.forEach(x=>{ if(!d.fail.some(y=>y.to===x.to)) d.fail.push(x); });
+  d.wait=uniq(d.wait.concat(r.wait)).filter(t=>!d.ok.includes(t) && !d.fail.some(y=>y.to===t));
+  d.at=new Date().toISOString(); return d;
+}
+/* строка состояния доставки для «Базы» и отчёта по ГСМ */
+function dlvText(m){
+  const d=m.dlv;
+  if(d && d.fail.length) return "Не доставлено: "+d.fail.map(x=>(x.to||"адресату")+(x.why?" ("+x.why+")":"")).join("; ")+(d.ok.length?". Доставлено: "+d.ok.join(", "):"");
+  if(d && d.ok.length) return "Доставлено"+((m.to||[]).length>1||d.ok.length<(m.to||[]).length ? ": "+d.ok.join(", ")+(d.wait.length?"; задерживается: "+d.wait.join(", "):"") : "");
+  if(d && d.wait.length) return "Доставка задерживается: "+d.wait.join(", ");
+  if(!m.id) return "";
+  return m.dsn ? "Ждёт отчёт о доставке" : "Сервер вашей почты не присылает отчёт о доставке — сообщит только об ошибке";
+}
 async function checkReplies(manual){
   if(replyBusy) return;
   if(!mailReady()){ if(manual) alert("Почта для отправки не настроена: «Данные → Почта для отправки»."); return; }
-  const pend=acts.filter(a=>a.mail && !a.signed);
-  if(!pend.length){ if(manual) toast("Нет отправленных актов, ожидающих ответа"); return; }
+  const pend=acts.filter(a=>a.mail && !a.signed), dlv=dlvPending();
+  if(!pend.length && !dlv.length){ if(manual) toast("Нет отправленных писем, ожидающих ответа или отчёта о доставке"); return; }
   replyBusy=true; if(manual) toast("Проверяю почту…");
   try{
-    const c=mailCfg(), since=new Date(Math.min(...pend.map(a=>+new Date(a.mail.sent)))-86400000);
-    const found=JSON.parse(await mailCall("check", {host:c.imap.host, port:c.imap.port, user:c.from, since:imapDate(since), keys:uniq(pend.map(a=>a.mail.subject))}));
+    const c=mailCfg(), since=new Date(Math.min(...pend.map(a=>+new Date(a.mail.sent)).concat(dlv.map(x=>+new Date(x.msg.sent||x.msg.at))))-86400000);
+    const keys=uniq(pend.map(a=>a.mail.subject)).concat(uniq(dlv.map(x=>x.msg.id.replace(/^<|>$/g,""))).map(i=>"msgid:"+i));
+    const found=JSON.parse(await mailCall("check", {host:c.imap.host, port:c.imap.port, user:c.from, since:imapDate(since), keys}));
+    // отчёты о доставке
+    const failed=[];
+    for(const x of dlv){
+      const key="msgid:"+x.msg.id.replace(/^<|>$/g,""); let d=x.msg.dlv, got=false;
+      for(const f of found.filter(y=>y.key===key && y.raw)){
+        const m=mimeParse(atob(f.raw)); if(!isReport(m) && !mimeAll(m).some(n=>n.type==="message/delivery-status")) continue;
+        d=dlvMerge(d, parseDsn(m), x.msg.to); got=true;
+      }
+      if(got){ x.save(d); if(d.fail.length && !(x.msg.dlv && x.msg.dlv.fail.length)) failed.push((x.msg.subject||"отчёт по ГСМ")+" → "+d.fail.map(y=>y.to||"адресат").join(", ")); }
+    }
+    if(failed.length) alert("Письмо не доставлено:\n"+failed.join("\n")+"\n\nПодробности — в «Базе» у акта (или в «Отчёте по ГСМ»). Проверьте адрес и отправьте ещё раз.");
     let done=0; const big=[];
-    for(const key of uniq(found.map(f=>f.key))){
+    for(const key of uniq(found.filter(f=>!f.key.startsWith("msgid:")).map(f=>f.key))){
       for(const f of found.filter(x=>x.key===key)){
         if(f.big){ big.push(key); continue; }   // больше 20 МБ — не загружалось
         const m=mimeParse(atob(f.raw)), from=parseAddrs(mimeWords(m.headers.from))[0]||"";
         if(from===c.from) continue;   // своё письмо
+        if(isReport(m)) continue;     // отчёт о доставке или возврат (в нём может быть наш же PDF) — не подписанный акт
         if(!mimeWords(m.headers.subject||"").includes(key)) continue;   // сервер мог искать по части темы
         const files=mimeFiles(m); if(!files.length) continue;
         const names=[];
@@ -1288,7 +1355,7 @@ async function checkReplies(manual){
         done++; break;
       }
     }
-    renderDb();
+    renderDb(); if(!$("#tab-data").classList.contains("hidden")) renderGsm();
     if(done) toast("Подписанных актов получено: "+done+" — сохранены в «Загрузки/АЗС»");
     else if(manual && !big.length) toast("Ответов с подписанными актами пока нет");
     if(big.length && manual) alert("Ответ на «"+uniq(big).join("», «")+"» больше 20 МБ — приложение его не загружает. Сохраните вложение из почты вручную.");
@@ -1382,8 +1449,10 @@ const ICON_REPEAT=`<svg viewBox="0 0 24 24" width="22" height="22" fill="none" s
 const ICON_TRASH=`<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>`;
 function mailState(a){
   if(a.signed) return `<div class="mailst ok">✓ подписан ${esc(fmtDate(missDay(a.signed)))}</div>`+
+    (a.mail && a.mail.dlv && a.mail.dlv.fail.length ? `<div class="mailst bad">⚠ ${esc(dlvText(a.mail))}</div>` : "")+
     (a.signed.files||[]).map(f=>`<button class="btn sm" data-signed="${esc(f)}" title="Открыть подписанный акт" style="margin-top:4px">📄 ${esc(f)}</button>`).join(" ");
-  if(a.mail) return `<div class="mailst">✉ отправлен ${esc(fmtDate(missDay({date:a.mail.sent})))}, ждёт подписанный акт</div>`;
+  if(a.mail){ const t=dlvText(a.mail), bad=a.mail.dlv && a.mail.dlv.fail.length;
+    return `<div class="mailst">✉ отправлен ${esc(fmtDate(missDay({date:a.mail.sent})))}, ждёт подписанный акт</div>`+(t?`<div class="mailst ${bad?"bad":a.mail.dlv&&a.mail.dlv.ok.length?"ok":""}">${bad?"⚠ ":a.mail.dlv&&a.mail.dlv.ok.length?"✓ ":""}${esc(t)}</div>`:""); }
   return "";
 }
 function renderDb(){
@@ -1511,7 +1580,7 @@ function gsmPages(G){
   });
   const [y,m]=G.month.split("-").map(Number), last=new Date(y,m,0).getDate(), next=m===12 ? dIso(y+1,1,1) : dIso(y,m+1,1);
   pages.push({html:renderSheet({sheet:"Акт ТС", key:"gsmAct", rowspan:true, blocks:[], cells:()=>({
-    A10:gsmActText(), A5:"1 "+MONTHS[m-1]+" "+y+" г.", A13:"Марка/модель: "+String(settings.carModel||"").toUpperCase(), A14:"Гос. рег. Знак:  "+(settings.carPlate||""),
+    A10:gsmActText(), F7:settings.gsmDept, A5:"1 "+MONTHS[m-1]+" "+y+" г.", A13:"Марка/модель: "+String(settings.carModel||"").toUpperCase(), A14:"Гос. рег. Знак:  "+(settings.carPlate||""),
     A15:"В период: "+fmtDate(dIso(y,m,1))+" - "+fmtDate(dIso(y,m,last)), G19:fmtN(G.total),
     A23:"Работодатель__________ "+(String(settings.gsmRep||"").trim() ? fioForms(settings.gsmRep).short : "")})}, null)});
   const used=G.weeks.filter(x=>x.trips.length).map(x=>x.w);
@@ -1596,16 +1665,17 @@ async function sendGsm(){
       (docx ? " и маршруты ("+docx.name+")" : "")+".\n\n"+[FIO().full, settings.pos].filter(Boolean).join(", ");
     const size=files.reduce((a,f)=>a+f.size,0), mb=(size/1048576).toFixed(1).replace(".",",");
     if(size>20*1048576 && !confirm("Файлы весят "+mb+" МБ — почта может не принять такое письмо. Всё равно отправить?")) return;
-    const mark=how=>{ settings.gsmSent=Object.assign({}, settings.gsmSent, {[month]:{at:new Date().toISOString(), to, how}}); store.set("settings",settings); renderGsm(); };
+    const mark=(how,r)=>{ settings.gsmSent=Object.assign({}, settings.gsmSent, {[month]:Object.assign({at:new Date().toISOString(), to, how}, r||{})}); store.set("settings",settings); renderGsm(); };
     if(mailReady()){
       const c=mailCfg();
       if(!confirm("Отправить отчёт по ГСМ за "+period+" ("+files.map(f=>f.name).join(", ")+", "+mb+" МБ)\nс "+c.from+" на "+to.join(", ")+"?")) return;
       toast("Отправляю отчёт…");
       const att=[]; for(const f of files) att.push({name:f.name, mime:f.type, b64:await blobToB64(f)});
       try{
-        await mailCall("files", {host:c.smtp.host, port:c.smtp.port, user:c.from, fromName:FIO().full||"", to, subject, text,
-          html:"<p>"+esc(text).replace(/\n\n/g,"</p><p>").replace(/\n/g,"<br>")+"</p>", files:att});
-        mark("app"); toast("Отчёт отправлен на "+to.join(", "));
+        const r=sentInfo(await mailCall("files", {host:c.smtp.host, port:c.smtp.port, user:c.from, fromName:FIO().full||"", to, subject, text,
+          html:"<p>"+esc(text).replace(/\n\n/g,"</p><p>").replace(/\n/g,"<br>")+"</p>", files:att}));
+        mark("app", {id:r.id, dsn:r.dsn}); toast("Отчёт отправлен на "+to.join(", "));
+        setTimeout(()=>checkReplies(false), 120000);
         return;
       }catch(e){
         if(!confirm("Не удалось отправить: "+mailWhy(e)+"\n\nОтправить через почтовое приложение?")) return;
@@ -1730,7 +1800,7 @@ function renderGsm(){
       <div class="acts"><button class="btn sm" data-fuelph="${r.id}" title="${r.photo?"Заменить":"Добавить"} фото чека">📷${r.photo?" заменить":" чек"}</button>
       <button class="ico del" data-rmfuel="${r.id}" title="Удалить">${ICON_TRASH}</button></div></div>`).join("") || `<p class="muted">Заправок нет.</p>`;
   const sent=(settings.gsmSent||{})[month];
-  $("#gsmSent").textContent = sent ? "Отчёт за этот месяц отправлен "+fmtDate(missDay({date:sent.at}))+" на "+(sent.to||[]).join(", ")+(sent.how==="app"?"":" (через почтовое приложение — проверьте, что письмо ушло)") : "";
+  $("#gsmSent").textContent = sent ? "Отчёт за этот месяц отправлен "+fmtDate(missDay({date:sent.at}))+" на "+(sent.to||[]).join(", ")+(sent.how==="app"?". "+dlvText(sent):" (через почтовое приложение — проверьте, что письмо ушло)") : "";
   $("#gsmInfo").textContent = "Поездок: "+G.trips.length+", пробег "+G.total+" км, расход "+fmtN(G.total*G.rate/100)+" л, заправлено "+fmtN(G.weeks.reduce((s,x)=>s+x.liters,0))+" л. Остаток на конец месяца: "+fmtN(G.end)+" л.";
 }
 let routeFor=null;
@@ -2197,7 +2267,8 @@ function showAbout(){
         <li>Вкладка «Печать»: отметьте нужные акты — ВР, Пломбы, ВБРР, ККТ. Лист можно увеличить: двумя пальцами, двойным касанием или кнопками − +; нажатие на проценты возвращает размер по ширине экрана.</li>
         <li>«Печать» — на принтер; «Сохранить PDF» — ${NATIVE?"в «Загрузки/АЗС/Акты»":"через меню «Поделиться» (например, «Сохранить в Файлы»)"}.</li>
         <li>«✉ На почту» — письмо с PDF: «Кому» — почта АЗС и адреса из настроек, тема — имя файла, в тексте просьба подписать и ссылка для ответа.${NATIVE?"":" На iPhone выберите «Почта» в меню «Поделиться» и вставьте скопированный адрес в «Кому»."}</li>
-        ${NATIVE?`<li>Отправка прямо из приложения: «Данные → Почта для отправки» — ваш адрес и пароль приложения. Тогда «✉ На почту» отправляет письмо сразу, с кнопкой «Для ответа нажмите сюда»; ответ с подписанным актом приложение находит само (при запуске и по «✉ Проверить ответы» в «Базе») и сохраняет в «Загрузки/АЗС».</li>`:""}
+        ${NATIVE?`<li>Отправка прямо из приложения: «Данные → Почта для отправки» — ваш адрес и пароль приложения. Тогда «✉ На почту» отправляет письмо сразу, с кнопкой «Для ответа нажмите сюда»; ответ с подписанным актом приложение находит само (при запуске и по «✉ Проверить ответы» в «Базе») и сохраняет в «Загрузки/АЗС».</li>
+        <li>Отчёт о доставке: при отправке из приложения почтовый сервер присылает на вашу почту отчёт по каждому адресу. В «Базе» у акта (и в «Отчёте по ГСМ») появляется «✓ Доставлено» или «⚠ Не доставлено: адрес (причина)», при недоставке приложение предупредит. Яндекс и Mail.ru такие отчёты присылают; Gmail — нет, тогда приложение узнает только о недоставке (письмо-возврат).</li>`:""}
       </ol>
       <h4>Отчёт по ГСМ</h4>
       <ol>
@@ -2217,7 +2288,7 @@ function showAbout(){
       </ol>
       <h4>Обратная связь</h4>
       <ol>
-        <li>Кнопка «✉ Обратная связь» в этом окне: выберите тип (ошибка, пожелание, вопрос), напишите сообщение и, если ждёте ответа, контакт.</li>
+        <li>Кнопка «✉ Обратная связь» в этом окне: выберите тип (ошибка, пожелание, вопрос), напишите сообщение. Телефон, фамилию и другие личные данные не пишите.</li>
         <li>Галочка «Приложить технические данные» добавляет версию приложения, модель телефона и сведения об ошибках — что именно уйдёт, видно под галочкой. Акты, адреса и пароли не отправляются.</li>
         <li>Без интернета сообщение сохраняется и уходит само при следующем запуске. Одно сообщение — не чаще раза в 30 секунд.</li>
       </ol>
@@ -2240,7 +2311,7 @@ function showAbout(){
    Сообщение автору в общую Google Форму (Проекты\_разное\feedback-form.md). На Android — окно и очередь в Java (Feedback.java),
    в веб-версии — здесь: без сети сообщение ждёт в localStorage и уходит при следующем запуске. */
 const FB_URL="https://docs.google.com/forms/d/e/1FAIpQLScDgKwOw11O4wnC9qYWLQbHl32YoQkIbRFWuulYbB0wDgHoGg/formResponse";
-const FB_F={app:"entry.400813246", ver:"entry.485866845", type:"entry.1186754114", msg:"entry.102019728", contact:"entry.1978692563", sys:"entry.2119105850", tech:"entry.2077322814"};
+const FB_F={app:"entry.400813246", ver:"entry.485866845", type:"entry.1186754114", msg:"entry.102019728", sys:"entry.2119105850", tech:"entry.2077322814"};
 const FB_TYPES=["Ошибка","Пожелание","Вопрос"], FB_QMAX=20, FB_GAP=30000;
 const errLog=[];   // последние ошибки страницы — для «технических данных» (без данных актов)
 function logErr(t){ errLog.push(new Date().toISOString().slice(0,19)+" "+String(t).slice(0,300)); if(errLog.length>50) errLog.shift(); }
@@ -2251,8 +2322,8 @@ function fbTech(){
     "Почта из приложения: "+(settings.mailFrom?"настроена":"нет"), ...(errLog.length?["Ошибки:"].concat(errLog):["Ошибок не было"])].join("\n");
 }
 const fbClip=(v,n)=>{ v=String(v||"").trim(); return v.length<=n ? v : v.slice(0,n-1)+"…"; };
-function fbBody(type, msg, contact, withTech){
-  const v={app:"Акты АЗС", ver:APP_VERSION, type, msg:fbClip(msg,4000), contact:fbClip(contact,300),
+function fbBody(type, msg, withTech){
+  const v={app:"Акты АЗС", ver:APP_VERSION, type, msg:fbClip(msg,4000), 
     sys:withTech ? fbClip((NATIVE?"Android":"Веб")+" · "+navigator.userAgent+" · "+navigator.language,300) : "", tech:withTech ? fbClip(fbTech(),8000) : ""};
   return Object.keys(FB_F).map(k=>FB_F[k]+"="+encodeURIComponent(v[k]||"")).join("&");
 }
@@ -2262,9 +2333,10 @@ async function fbPost(body){   // форма не даёт CORS: ответ не
 }
 const fbQueue=()=>{ try{ return JSON.parse(localStorage.getItem("akt2fb")||"[]"); }catch(e){ return []; } };
 const fbSaveQ=q=>{ try{ localStorage.setItem("akt2fb", JSON.stringify(q.slice(-FB_QMAX))); }catch(e){} };
+const fbNoContact=b=>b.replace(/&entry\.1978692563=[^&]*/,"");   // из очереди прежних версий контакт не отправляется
 async function fbSendQueued(){
   const q=fbQueue(); if(!q.length || navigator.onLine===false) return;
-  while(q.length && await fbPost(q[0])) q.shift();
+  while(q.length && await fbPost(fbNoContact(q[0]))) q.shift();
   fbSaveQ(q);
 }
 let fbLast=0;
@@ -2274,7 +2346,7 @@ function openFeedback(){
     <div class="muted">Сообщение уйдёт автору приложения. Напишите, что случилось или что хотелось бы изменить.</div>
     <div class="chips" id="fbType">${FB_TYPES.map((t,i)=>`<button class="chip${i?"":" on"}" data-t="${t}">${t}</button>`).join("")}</div>
     <label>Сообщение</label><textarea id="fbMsg" rows="5" maxlength="4000"></textarea>
-    <label>Контакт, если ждёте ответа (необязательно)</label><input id="fbContact" maxlength="300">
+    <div class="hint">Не пишите телефон, фамилию и другие личные данные</div>
     <label class="check"><input type="checkbox" id="fbTech" checked> Приложить технические данные</label>
     <div class="hint" id="fbPrev" style="white-space:pre-wrap">Приложение: Акты АЗС ${esc(APP_VERSION)}\nСистема: ${esc((NATIVE?"Android":"Веб")+" · "+navigator.userAgent)}\n\n${esc(fbTech())}</div>
     <div class="btns"><button class="btn pri" id="fbSend" style="flex:1">Отправить</button></div>
@@ -2287,7 +2359,7 @@ function openFeedback(){
     if(!msg) return toast("Напишите сообщение");
     const wait=FB_GAP-(Date.now()-fbLast); if(wait>0) return toast("Следующее сообщение можно отправить через "+Math.ceil(wait/1000)+" с.");
     fbLast=Date.now(); e.target.disabled=true;
-    const body=fbBody(type, msg, bg.querySelector("#fbContact").value, bg.querySelector("#fbTech").checked);
+    const body=fbBody(type, msg, bg.querySelector("#fbTech").checked);
     const ok=navigator.onLine!==false && await fbPost(body);
     if(!ok){ const q=fbQueue(); q.push(body); fbSaveQ(q); } else fbSendQueued();
     bg.remove();
@@ -2340,6 +2412,11 @@ $("#camInput").onchange=e=>onPhoto(e.target.files[0]);
   });
 })();
 bindAct(); bindDb(); bindData(); renderAct();
+/* справочник и исполнитель больше не встроены: кто их ни разу не менял, после обновления восстанавливает из копии */
+if(HAD_DATA && (!ref.azs.length || !String(settings.fio||"").trim()) && !store.get("noteRef", false)){
+  store.set("noteRef", true);
+  setTimeout(()=>alert("Справочник АЗС и данные исполнителя больше не встроены в приложение. Если они пустые, откройте «Данные»: восстановите из копии «Загрузки/АЗС/akty-backup.json» или загрузите справочник из Excel и заполните «Исполнителя»."), 500);
+}
 setTimeout(()=>checkUpdate(false), 3000);   // проверка обновлений при каждом запуске, без настроек
 if(!NATIVE) setTimeout(fbSendQueued, 5000);   // обратная связь, не ушедшая без сети (на Android — Feedback.sendQueuedAsync)
 setTimeout(()=>checkReplies(false), 8000);   // ответы с подписанными актами — при каждом запуске, без сети молча
